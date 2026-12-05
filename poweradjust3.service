@@ -1,0 +1,14 @@
+[Unit]
+Description=Aquacomputer Poweradjust 3 GPU fan daemon
+After=multi-user.target
+
+[Service]
+Type=simple
+User=acjohnson
+WorkingDirectory=/home/acjohnson/Projects/aquacomputer-poweradjust-3-linux
+ExecStart=/usr/bin/python3 /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80 --min-pct 47 --max-pct 100 --interval 5
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
