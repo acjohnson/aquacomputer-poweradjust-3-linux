@@ -52,6 +52,12 @@ REPORT_ID_CONFIG_WRITE = 0x04  # 46 bytes, write via os.write
 CONFIG_READ_LENGTH = 50
 CONFIG_WRITE_LENGTH = 46
 
+# Config report offset for current fan speed (raw 0-255)
+CONFIG_SPEED_OFFSET = 13
+
+# Below this percentage the fan physically stops spinning
+MIN_FAN_PCT = 47.0
+
 # Status report offsets (50-byte input report) — unverified, device rarely pushes
 ST_TEMP1_OFFSET = 0x01
 ST_TEMP2_OFFSET = 0x03
@@ -84,16 +90,33 @@ def read_config(fd: int) -> bytearray:
     return bytearray(raw)
 
 
+def read_speed(fd: int) -> int:
+    """Read the current fan speed (raw 0-255) from the config report."""
+    config = read_config(fd)
+    return config[CONFIG_SPEED_OFFSET]
+
+
+def _pct_to_raw(percent: float) -> int:
+    """Convert a 0-100 percentage to a 0-255 raw speed byte (clamped)."""
+    raw = int(round(percent / 100.0 * 255))
+    return max(0, min(255, raw))
+
+
 def write_speed(fd: int, percent: float) -> None:
     """
     Set fan speed by writing a ReportID 4 payload (46 bytes) followed by
     a ReportID 1 commit (6 bytes). Speed is 0-255 (255 = 100%).
+    Clamps to MIN_FAN_PCT (47%) — below this the fan stops spinning.
     """
     if not 0 <= percent <= 100:
         raise ValueError(f"Speed must be 0-100, got {percent}")
 
-    raw_speed = int(round(percent / 100.0 * 255))
-    raw_speed = max(0, min(255, raw_speed))
+    if percent < MIN_FAN_PCT:
+        print(f"  Warning: {percent:.0f}% is below the {MIN_FAN_PCT:.0f}% minimum — "
+              f"clamping (fan stops below this).", file=sys.stderr)
+        percent = MIN_FAN_PCT
+
+    raw_speed = _pct_to_raw(percent)
 
     # Build 46-byte ReportID 4 payload: [0x04, 0x01, speed, zeros...]
     report = bytearray(CONFIG_WRITE_LENGTH)
@@ -129,11 +152,18 @@ def read_status(fd: int, timeout: float = 1.0) -> bytes:
 
 def show_status(fd: int) -> None:
     """Read and display the status report."""
+    # Always show configured speed (from config report, reliable)
+    try:
+        raw_speed = read_speed(fd)
+        pct = raw_speed / 255.0 * 100.0
+        print(f"  Fan speed:      {raw_speed} ({pct:.0f}%)")
+    except OSError:
+        print("  Fan speed:      (unreadable)")
+
     try:
         st = read_status(fd)
     except TimeoutError:
-        print("  (No status data — device not pushing input reports)")
-        print("  Use --read-config to see current settings instead.")
+        print("  (No live status — device not pushing input reports)")
         return
 
     temp1 = struct.unpack_from('<H', st, ST_TEMP1_OFFSET)[0] / 10.0
@@ -173,6 +203,31 @@ def read_gpu_temp(gpu_id: str) -> float:
     return float(result.stdout.strip())
 
 
+def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
+                     min_pct: float, max_pct: float) -> float:
+    """Map a GPU temperature to a fan percentage via linear interpolation."""
+    clamped = max(min_temp, min(max_temp, temp))
+    if max_temp == min_temp:
+        return min_pct
+    frac = (clamped - min_temp) / (max_temp - min_temp)
+    return min_pct + frac * (max_pct - min_pct)
+
+
+def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
+                 min_pct: float, max_pct: float, last_raw: int | None) -> int:
+    """
+    Compute the target speed for the current temperature and write to the
+    device if the raw byte changed. Returns the new raw speed value.
+    """
+    pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+    raw_speed = _pct_to_raw(pct)
+
+    if raw_speed != last_raw:
+        write_speed(fd, pct)
+
+    return raw_speed
+
+
 def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                min_pct: float, max_pct: float, interval: int) -> None:
     """
@@ -193,25 +248,12 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     try:
         while True:
             temp = read_gpu_temp(gpu_id)
-
-            # Clamp temperature to range, then map linearly to percent
-            clamped = max(min_temp, min(max_temp, temp))
-            if max_temp == min_temp:
-                pct = min_pct
-            else:
-                frac = (clamped - min_temp) / (max_temp - min_temp)
-                pct = min_pct + frac * (max_pct - min_pct)
-
-            raw_speed = int(round(pct / 100.0 * 255))
-            raw_speed = max(0, min(255, raw_speed))
+            last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
+                                          min_pct, max_pct, last_raw_speed)
 
             ts = time.strftime("%H:%M:%S")
-            if raw_speed != last_raw_speed:
-                write_speed(fd, pct)
-                last_raw_speed = raw_speed
-                print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (raw {raw_speed})")
-            else:
-                print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (unchanged)")
+            pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+            print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
 
             time.sleep(interval)
     except KeyboardInterrupt:
