@@ -268,39 +268,42 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
 
     try:
         while True:
-            temp = read_gpu_temp(gpu_id)
+            try:
+                temp = read_gpu_temp(gpu_id)
 
-            if state is not None:
-                with state.lock:
-                    mode = state.mode
-                    manual_pct = state.manual_pct
-            else:
-                mode = "auto"
-                manual_pct = 50.0
+                if state is not None:
+                    with state.lock:
+                        mode = state.mode
+                        manual_pct = state.manual_pct
+                else:
+                    mode = "auto"
+                    manual_pct = 50.0
 
-            if mode == "manual":
-                pct = manual_pct
-                raw_speed = _pct_to_raw(pct)
-                if raw_speed != last_raw_speed:
-                    if last_raw_speed is None:
-                        _log("info", f"fan set to {pct:.0f}% (manual, raw {raw_speed})")
-                    else:
-                        _log("info", f"fan speed (manual) {last_raw_speed} → {raw_speed}  ({pct:.0f}%)")
-                    write_speed(fd, pct)
-                    last_raw_speed = raw_speed
-                _log("debug", f"GPU {temp:.0f}°C | manual fan {pct:.0f}% (raw {raw_speed})")
-            else:
-                last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
-                                              min_pct, max_pct, last_raw_speed)
-                pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
+                if mode == "manual":
+                    pct = manual_pct
+                    raw_speed = _pct_to_raw(pct)
+                    if raw_speed != last_raw_speed:
+                        if last_raw_speed is None:
+                            _log("info", f"fan set to {pct:.0f}% (manual, raw {raw_speed})")
+                        else:
+                            _log("info", f"fan speed (manual) {last_raw_speed} → {raw_speed}  ({pct:.0f}%)")
+                        write_speed(fd, pct)
+                        last_raw_speed = raw_speed
+                    _log("debug", f"GPU {temp:.0f}°C | manual fan {pct:.0f}% (raw {raw_speed})")
+                else:
+                    last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
+                                                  min_pct, max_pct, last_raw_speed)
+                    pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+                    _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
 
-            if state is not None:
-                with state.lock:
-                    state.gpu_temp = temp
-                    state.fan_pct = pct
-                    state.fan_raw = last_raw_speed
-                    state.last_update = time.monotonic()
+                if state is not None:
+                    with state.lock:
+                        state.gpu_temp = temp
+                        state.fan_pct = pct
+                        state.fan_raw = last_raw_speed
+                        state.last_update = time.monotonic()
+            except OSError as e:
+                _log("warn", f"device error: {e} — retrying next tick")
 
             time.sleep(interval)
     except KeyboardInterrupt:
