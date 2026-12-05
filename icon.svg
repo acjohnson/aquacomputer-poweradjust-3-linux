@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Background circle (dark) -->
+  <circle cx="32" cy="32" r="30" fill="#161b22" stroke="#00d4aa" stroke-width="2"/>
+  <!-- Fan blades -->
+  <g transform="translate(32,32)">
+    <path d="M0,-6 C8,-14 18,-10 16,-2 C14,4 6,4 0,-6Z" fill="#00d4aa" opacity="0.9"/>
+    <path d="M0,-6 C8,-14 18,-10 16,-2 C14,4 6,4 0,-6Z" fill="#00d4aa" opacity="0.9" transform="rotate(120)"/>
+    <path d="M0,-6 C8,-14 18,-10 16,-2 C14,4 6,4 0,-6Z" fill="#00d4aa" opacity="0.9" transform="rotate(240)"/>
+  </g>
+  <!-- Center hub -->
+  <circle cx="32" cy="32" r="5" fill="#00d4aa"/>
+  <circle cx="32" cy="32" r="2.5" fill="#161b22"/>
+</svg>

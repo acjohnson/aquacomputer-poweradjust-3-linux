@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PowerAdjust 3
+Comment=Aquacomputer Poweradjust 3 fan speed controller
+Exec=/home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/.venv/bin/python /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/poweradjust3-ui.py
+Icon=/home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/icon.svg
+Terminal=false
+Categories=System;HardwareSettings;
+Keywords=fan;temperature;gpu;aquacomputer;
