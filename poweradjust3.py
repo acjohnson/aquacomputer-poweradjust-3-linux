@@ -21,12 +21,15 @@ Usage:
 
 import argparse
 import fcntl
+import json
 import os
 import select
 import struct
 import subprocess
 import sys
+import threading
 import time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 # ─── HID ioctl definitions ───────────────────────────────────────────────────
 _IOC_READ = 2
@@ -247,7 +250,8 @@ def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
 
 
 def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
-               min_pct: float, max_pct: float, interval: int) -> None:
+               min_pct: float, max_pct: float, interval: int,
+               state: "DaemonState | None" = None) -> None:
     """
     Poll GPU temperature and map it linearly to fan speed.
     Only writes to the device when the quantized 0-255 speed byte changes.
@@ -265,15 +269,152 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     try:
         while True:
             temp = read_gpu_temp(gpu_id)
-            last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
-                                          min_pct, max_pct, last_raw_speed)
 
-            pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-            _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
+            if state is not None:
+                with state.lock:
+                    mode = state.mode
+                    manual_pct = state.manual_pct
+            else:
+                mode = "auto"
+                manual_pct = 50.0
+
+            if mode == "manual":
+                pct = manual_pct
+                raw_speed = _pct_to_raw(pct)
+                if raw_speed != last_raw_speed:
+                    if last_raw_speed is None:
+                        _log("info", f"fan set to {pct:.0f}% (manual, raw {raw_speed})")
+                    else:
+                        _log("info", f"fan speed (manual) {last_raw_speed} → {raw_speed}  ({pct:.0f}%)")
+                    write_speed(fd, pct)
+                    last_raw_speed = raw_speed
+                _log("debug", f"GPU {temp:.0f}°C | manual fan {pct:.0f}% (raw {raw_speed})")
+            else:
+                last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
+                                              min_pct, max_pct, last_raw_speed)
+                pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+                _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
+
+            if state is not None:
+                with state.lock:
+                    state.gpu_temp = temp
+                    state.fan_pct = pct
+                    state.fan_raw = last_raw_speed
+                    state.last_update = time.monotonic()
 
             time.sleep(interval)
     except KeyboardInterrupt:
         print("\n  Stopped.")
+
+
+# ─── HTTP API (for desktop UI) ───────────────────────────────────────────────
+class DaemonState:
+    """Shared state between the daemon loop and the HTTP API thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.gpu_temp: float = 0.0
+        self.fan_pct: float = 0.0
+        self.fan_raw: int = 0
+        self.last_update: float = 0.0
+        self.fd: int | None = None
+        self.gpu_id: str = "0"
+        self.mode: str = "auto"       # "auto" or "manual"
+        self.manual_pct: float = 50.0  # fixed speed when in manual mode
+
+
+class _APIHandler(BaseHTTPRequestHandler):
+    """Minimal JSON API handler for the Poweradjust 3 daemon."""
+
+    state: DaemonState  # set by the server factory
+
+    def _json(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/api/health":
+            self._json(200, {"ok": True})
+        elif self.path == "/api/status":
+            with self.state.lock:
+                self._json(200, {
+                    "gpu_temp": self.state.gpu_temp,
+                    "fan_pct": self.state.fan_pct,
+                    "fan_raw": self.state.fan_raw,
+                    "last_update": self.state.last_update,
+                    "mode": self.state.mode,
+                    "manual_pct": self.state.manual_pct,
+                })
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path == "/api/speed":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            try:
+                data = json.loads(body)
+                pct = float(data["pct"])
+            except (json.JSONDecodeError, KeyError, ValueError):
+                self._json(400, {"error": "expected JSON body: {\"pct\": 0-100}"})
+                return
+            if not 0 <= pct <= 100:
+                self._json(400, {"error": "pct must be 0-100"})
+                return
+            with self.state.lock:
+                if self.state.fd is None:
+                    self._json(503, {"error": "device not available"})
+                    return
+                try:
+                    write_speed(self.state.fd, pct)
+                    raw = _pct_to_raw(pct)
+                    self.state.fan_pct = pct
+                    self.state.fan_raw = raw
+                    self.state.manual_pct = pct
+                    self.state.mode = "manual"
+                    self.state.last_update = time.monotonic()
+                    self._json(200, {"ok": True, "pct": pct, "raw": raw, "mode": "manual"})
+                except Exception as e:
+                    self._json(500, {"error": str(e)})
+        elif self.path == "/api/mode":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            try:
+                data = json.loads(body)
+                mode = data["mode"]
+            except (json.JSONDecodeError, KeyError, ValueError):
+                self._json(400, {"error": "expected JSON body: {\"mode\": \"auto\"|\"manual\"}"})
+                return
+            if mode not in ("auto", "manual"):
+                self._json(400, {"error": "mode must be 'auto' or 'manual'"})
+                return
+            with self.state.lock:
+                self.state.mode = mode
+                self.state.last_update = time.monotonic()
+                if mode == "manual":
+                    self.state.fan_pct = self.state.manual_pct
+                    self.state.fan_raw = _pct_to_raw(self.state.manual_pct)
+                self._json(200, {"ok": True, "mode": mode})
+        else:
+            self._json(404, {"error": "not found"})
+
+    def log_message(self, format, *args):
+        _log("debug", f"API: {format % args}")
+
+
+def start_api_server(state: DaemonState, port: int) -> ThreadingHTTPServer:
+    """Create and start the HTTP API server in a daemon thread."""
+    handler = type("BoundHandler", (_APIHandler,), {"state": state})
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _log("info", f"API server listening on http://127.0.0.1:{port}")
+    return server
 
 
 # ─── Main ────────────────────────────────────────────────────────────────────
@@ -307,7 +448,7 @@ def main():
     )
     parser.add_argument(
         '--gpu-id', default='0',
-        help="GPU index for nvidia-smi (default: 0)"
+        help="GPU index or PCI bus ID for nvidia-smi (default: 0, e.g. 0000:83:00.0)"
     )
     parser.add_argument(
         '--min-temp', type=float, default=30.0,
@@ -328,6 +469,18 @@ def main():
     parser.add_argument(
         '--interval', type=int, default=5,
         help="Daemon poll interval in seconds (default: 5)"
+    )
+    parser.add_argument(
+        '--api-port', type=int, default=8765,
+        help="HTTP API port for desktop UI (default: 8765, 0 to disable)"
+    )
+    parser.add_argument(
+        '--mode', choices=['auto', 'manual'], default='auto',
+        help="Initial control mode: auto (temp-based) or manual (fixed speed, default: auto)"
+    )
+    parser.add_argument(
+        '--manual-pct', type=float, default=50.0,
+        help="Fixed fan speed %% when starting in manual mode (default: 50)"
     )
 
     args = parser.parse_args()
@@ -371,8 +524,15 @@ def main():
                 print("\n  Stopped.")
 
         if args.daemon:
+            state = DaemonState()
+            state.fd = fd
+            state.gpu_id = args.gpu_id
+            state.mode = args.mode
+            state.manual_pct = args.manual_pct
+            if args.api_port > 0:
+                start_api_server(state, args.api_port)
             run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
-                       args.min_pct, args.max_pct, args.interval)
+                       args.min_pct, args.max_pct, args.interval, state)
     finally:
         os.close(fd)
 
