@@ -17,6 +17,16 @@ from USBPcap captures of the official Aquasuite software (Windows).
 - Python 3.8+
 - Access to the HID device (either `root` or membership in the `plugdev` group)
 
+### Installation
+
+Add your user to the `plugdev` group (required for non-root access):
+
+```bash
+sudo usermod -aG plugdev $USER
+```
+
+Log out and back in for the group change to take effect.
+
 ### udev rule
 
 Create `/etc/udev/rules.d/99-aquacomputer.rules`:
@@ -38,7 +48,7 @@ sudo udevadm trigger
 # Set fan speed (0-100%)
 python3 poweradjust3.py --set-speed 75
 
-# Read current config (mode, speed, raw hex)
+# Read current config (raw hex dump)
 python3 poweradjust3.py --read-config
 
 # Try to read live status (RPM, temp, voltage)
@@ -52,6 +62,13 @@ python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 
 # Combine: set speed then read config
 python3 poweradjust3.py --set-speed 50 --read-config
+
+# Daemon: map GPU temperature to fan speed
+python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80
+
+# Daemon with custom fan range and poll interval
+python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 40 --max-temp 75 \
+    --min-pct 25 --max-pct 100 --interval 3
 ```
 
 ## Protocol
@@ -88,16 +105,9 @@ Two sequential writes via `os.write()`:
 
 `HIDIOCGFEATURE` ioctl with ReportID `0x03`, 50 bytes.
 
-Key fields (offsets from byte 0):
-
-| Offset | Size | Description |
-|--------|------|-------------|
-| 0 | 1 | Report ID (`0x03`) |
-| 8 | 1 | Fan mode (0=Manual, 1=PID, 2=Curve, 3-10=Follow N) |
-| 9–10 | 2 | Speed (u16 BE, 0–10000 = 0–100%) |
-
-Note: the config read shows the *stored* configuration. The active speed set
-via ReportID 4 may not be reflected here immediately.
+The config read shows the *stored* configuration. The active speed set via
+ReportID 4 is not reflected here (offset 9–10 remains `0x0000` even while the
+fan is running). Field offsets beyond the report ID are not yet decoded.
 
 ### Speed Mapping
 
@@ -110,6 +120,29 @@ The write uses a 0–255 scale:
 | 50% | `0x7F` |
 | 80% | `0xCC` |
 | 100% | `0xFF` |
+
+## Daemon Mode
+
+`--daemon` polls GPU temperature via `nvidia-smi` and maps it linearly to fan
+speed. The device is only written when the quantized 0–255 speed byte changes,
+avoiding unnecessary USB traffic.
+
+```
+temp ≤ min-temp  →  min-pct
+temp ≥ max-temp  →  max-pct
+in between       →  linear interpolation
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--gpu-id` | `0` | GPU index for `nvidia-smi --id=` |
+| `--min-temp` | `30` | GPU temp (°C) mapped to min-pct |
+| `--max-temp` | `80` | GPU temp (°C) mapped to max-pct |
+| `--min-pct` | `25` | Fan speed % at min-temp |
+| `--max-pct` | `100` | Fan speed % at max-temp |
+| `--interval` | `5` | Poll interval in seconds |
+
+Requires `nvidia-smi` (NVIDIA driver installed).
 
 ## How This Was Reverse-Engineered
 
