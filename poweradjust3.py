@@ -16,6 +16,7 @@ Usage:
     python3 poweradjust3.py --status
     python3 poweradjust3.py --read-config
     python3 poweradjust3.py --set-speed 50 --read-config
+    python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80
 """
 
 import argparse
@@ -23,6 +24,7 @@ import fcntl
 import os
 import select
 import struct
+import subprocess
 import sys
 import time
 
@@ -50,11 +52,7 @@ REPORT_ID_CONFIG_WRITE = 0x04  # 46 bytes, write via os.write
 CONFIG_READ_LENGTH = 50
 CONFIG_WRITE_LENGTH = 46
 
-# Config read offsets (50-byte report, byte 0 = report ID)
-CFG_FAN_MODE_OFFSET = 0x08
-CFG_FAN_SPEED_OFFSET = 0x09    # u16 BE: 0..10000
-
-# Status report offsets (50-byte input report)
+# Status report offsets (50-byte input report) — unverified, device rarely pushes
 ST_TEMP1_OFFSET = 0x01
 ST_TEMP2_OFFSET = 0x03
 ST_FLOW_OFFSET = 0x09
@@ -110,11 +108,10 @@ def write_speed(fd: int, percent: float) -> None:
     os.write(fd, commit)
 
 
-def read_status(fd: int, timeout: float = 2.0) -> bytes:
+def read_status(fd: int, timeout: float = 1.0) -> bytes:
     """
     Read the status report (ID 0x01) from the interrupt endpoint.
-    The device may not push reports when idle — this will timeout if no
-    data arrives.
+    The device rarely pushes reports when idle — this will timeout quickly.
     """
     deadline = time.monotonic() + timeout
     while True:
@@ -159,14 +156,66 @@ def show_status(fd: int) -> None:
 def show_config(fd: int) -> None:
     """Dump the current config report (read via ioctl)."""
     config = read_config(fd)
-    mode = config[CFG_FAN_MODE_OFFSET]
-    mode_names = {0: "Manual", 1: "PID", 2: "Curve", 3: "Follow 1", 4: "Follow 2",
-                  5: "Follow 3", 6: "Follow 4", 7: "Follow 5", 8: "Follow 6",
-                  9: "Follow 7", 10: "Follow 8"}
-    raw_speed = (config[CFG_FAN_SPEED_OFFSET] << 8) | config[CFG_FAN_SPEED_OFFSET + 1]
-    print(f"  Mode:  0x{mode:02X} ({mode_names.get(mode, 'Unknown')})")
-    print(f"  Speed: {raw_speed} ({raw_speed / 100:.1f}%)")
     print(f"  Raw:   {config.hex()}")
+
+
+# ─── Daemon: GPU-temp-driven fan control ─────────────────────────────────────
+def read_gpu_temp(gpu_id: str) -> float:
+    """Read GPU temperature via nvidia-smi. Returns temperature in °C."""
+    cmd = [
+        "nvidia-smi", f"--id={gpu_id}",
+        "--query-gpu=temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(f"nvidia-smi failed: {result.stderr.strip()}")
+    return float(result.stdout.strip())
+
+
+def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
+               min_pct: float, max_pct: float, interval: int) -> None:
+    """
+    Poll GPU temperature and map it linearly to fan speed.
+    Only writes to the device when the quantized 0-255 speed byte changes.
+    """
+    if min_temp >= max_temp:
+        raise ValueError("--min-temp must be less than --max-temp")
+    if min_pct > max_pct:
+        raise ValueError("--min-pct must be less than or equal to --max-pct")
+
+    last_raw_speed = None
+    print(f"  Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
+          f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s)")
+    print(f"  Ctrl+C to stop.")
+    print()
+
+    try:
+        while True:
+            temp = read_gpu_temp(gpu_id)
+
+            # Clamp temperature to range, then map linearly to percent
+            clamped = max(min_temp, min(max_temp, temp))
+            if max_temp == min_temp:
+                pct = min_pct
+            else:
+                frac = (clamped - min_temp) / (max_temp - min_temp)
+                pct = min_pct + frac * (max_pct - min_pct)
+
+            raw_speed = int(round(pct / 100.0 * 255))
+            raw_speed = max(0, min(255, raw_speed))
+
+            ts = time.strftime("%H:%M:%S")
+            if raw_speed != last_raw_speed:
+                write_speed(fd, pct)
+                last_raw_speed = raw_speed
+                print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (raw {raw_speed})")
+            else:
+                print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (unchanged)")
+
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n  Stopped.")
 
 
 # ─── Main ────────────────────────────────────────────────────────────────────
@@ -194,10 +243,39 @@ def main():
         '--monitor', '-m', type=int, metavar='SECS',
         help="Monitor status every SECS seconds (Ctrl+C to stop)"
     )
+    parser.add_argument(
+        '--daemon', action='store_true',
+        help="Run as daemon: map GPU temp to fan speed"
+    )
+    parser.add_argument(
+        '--gpu-id', default='0',
+        help="GPU index for nvidia-smi (default: 0)"
+    )
+    parser.add_argument(
+        '--min-temp', type=float, default=30.0,
+        help="GPU temp (°C) mapped to min-pct (default: 30)"
+    )
+    parser.add_argument(
+        '--max-temp', type=float, default=80.0,
+        help="GPU temp (°C) mapped to max-pct (default: 80)"
+    )
+    parser.add_argument(
+        '--min-pct', type=float, default=25.0,
+        help="Fan speed %% at min-temp (default: 25)"
+    )
+    parser.add_argument(
+        '--max-pct', type=float, default=100.0,
+        help="Fan speed %% at max-temp (default: 100)"
+    )
+    parser.add_argument(
+        '--interval', type=int, default=5,
+        help="Daemon poll interval in seconds (default: 5)"
+    )
 
     args = parser.parse_args()
 
-    if not args.set_speed and not args.status and not args.read_config and not args.monitor:
+    if (args.set_speed is None and not args.status and not args.read_config
+            and not args.monitor and not args.daemon):
         parser.print_help()
         sys.exit(0)
 
@@ -233,6 +311,10 @@ def main():
                     time.sleep(args.monitor)
             except KeyboardInterrupt:
                 print("\n  Stopped.")
+
+        if args.daemon:
+            run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
+                       args.min_pct, args.max_pct, args.interval)
     finally:
         os.close(fd)
 
