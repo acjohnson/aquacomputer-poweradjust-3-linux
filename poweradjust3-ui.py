@@ -35,7 +35,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QSlider, QGroupBox, QSystemTrayIcon, QMenu, QSizePolicy,
-    QFrame, QGridLayout, QCheckBox,
+    QFrame, QGridLayout, QCheckBox, QMenuBar,
 )
 import pyqtgraph as pg
 
@@ -44,7 +44,7 @@ API_HOST = "127.0.0.1"
 API_PORT = 8765
 POLL_INTERVAL_MS = 1500
 GRAPH_WINDOW = timedelta(minutes=5)
-MAX_POINTS = 200  # ~5 min at 1.5s intervals
+MAX_POINTS = 900  # 15 min at 1s intervals (worst case for graph window)
 
 MIN_FAN_PCT = 47
 MAX_FAN_PCT = 100
@@ -204,6 +204,10 @@ class DaemonPoller(QThread):
         self.host = host
         self.port = port
         self._running = True
+        self._interval_ms = POLL_INTERVAL_MS
+
+    def set_interval(self, ms: int):
+        self._interval_ms = ms
 
     def run(self):
         url = f"http://{self.host}:{self.port}/api/status"
@@ -214,7 +218,7 @@ class DaemonPoller(QThread):
                     self.data_received.emit(data)
             except Exception as e:
                 self.error_occurred.emit(str(e))
-            self.msleep(POLL_INTERVAL_MS)
+            self.msleep(self._interval_ms)
 
     def stop(self):
         self._running = False
@@ -241,6 +245,7 @@ class PowerAdjustUI(QMainWindow):
         self.fan_pcts: deque[float] = deque(maxlen=MAX_POINTS)
 
         self._build_ui()
+        self._build_menubar()
         self._build_tray()
         self._connect_signals()
 
@@ -250,10 +255,8 @@ class PowerAdjustUI(QMainWindow):
         self.poller.error_occurred.connect(self._on_poll_error)
         self.poller.start()
 
-        if start_in_tray:
+        if start_in_tray and self.tray:
             self.showMinimized()
-            self.tray.showMessage("Poweradjust 3", "Running in tray",
-                                  QSystemTrayIcon.MessageIcon.Information, 2000)
 
     # ── UI construction ─────────────────────────────────────────────────────
     def _build_ui(self):
@@ -351,23 +354,111 @@ class PowerAdjustUI(QMainWindow):
 
         layout.addWidget(control)
 
+    # ── Menu bar ────────────────────────────────────────────────────────────
+    def _build_menubar(self):
+        menubar = self.menuBar()
+
+        # File menu
+        file_menu = menubar.addMenu("&File")
+        quit_action = QAction("&Quit", self)
+        quit_action.setShortcut(QKeySequence("Ctrl+Q"))
+        quit_action.triggered.connect(self._force_quit)
+        file_menu.addAction(quit_action)
+
+        # Settings menu
+        settings_menu = menubar.addMenu("&Settings")
+
+        # Close to tray (checkable)
+        self.close_to_tray_action = QAction("Close to &Tray", self)
+        self.close_to_tray_action.setCheckable(True)
+        self.close_to_tray_action.setChecked(
+            self.settings.value("minimize_to_tray", True, type=bool)
+        )
+        self.close_to_tray_action.toggled.connect(self._on_close_to_tray_toggled)
+        settings_menu.addAction(self.close_to_tray_action)
+
+        # Start in tray (checkable)
+        self.start_in_tray_action = QAction("&Start in Tray", self)
+        self.start_in_tray_action.setCheckable(True)
+        self.start_in_tray_action.setChecked(
+            self.settings.value("start_in_tray", False, type=bool)
+        )
+        self.start_in_tray_action.toggled.connect(self._on_start_in_tray_toggled)
+        settings_menu.addAction(self.start_in_tray_action)
+
+        settings_menu.addSeparator()
+
+        # Poll interval submenu
+        poll_menu = settings_menu.addMenu("&Poll Interval")
+        self._poll_interval_ms = self.settings.value("poll_interval_ms", POLL_INTERVAL_MS, type=int)
+        self._poll_actions = []
+        for label, ms in [("1s", 1000), ("1.5s", 1500), ("2s", 2000), ("3s", 3000), ("5s", 5000)]:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(ms == self._poll_interval_ms)
+            act.triggered.connect(lambda _=False, m=ms: self._set_poll_interval(m))
+            poll_menu.addAction(act)
+            self._poll_actions.append(act)
+
+        # Graph window submenu
+        graph_menu = settings_menu.addMenu("&Graph Window")
+        self._graph_window = timedelta(
+            seconds=self.settings.value("graph_window_s", GRAPH_WINDOW.total_seconds(), type=int)
+        )
+        self._graph_actions = []
+        for label, secs in [("2 min", 120), ("5 min", 300), ("10 min", 600), ("15 min", 900)]:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(secs == int(self._graph_window.total_seconds()))
+            act.triggered.connect(lambda _=False, s=secs: self._set_graph_window(s))
+            graph_menu.addAction(act)
+            self._graph_actions.append(act)
+
+    def _on_close_to_tray_toggled(self, checked: bool):
+        self.settings.setValue("minimize_to_tray", checked)
+
+    def _on_start_in_tray_toggled(self, checked: bool):
+        self.settings.setValue("start_in_tray", checked)
+
+    def _set_poll_interval(self, ms: int):
+        self._poll_interval_ms = ms
+        self.settings.setValue("poll_interval_ms", ms)
+        for act in self._poll_actions:
+            act.setChecked(act.text().strip() in (f"{ms//1000}s", f"{ms/1000:.1f}s"))
+        self.poller.set_interval(ms)
+
+    def _set_graph_window(self, secs: int):
+        self._graph_window = timedelta(seconds=secs)
+        self.settings.setValue("graph_window_s", secs)
+        for act in self._graph_actions:
+            act.setChecked(int(self._graph_window.total_seconds()) == secs)
+
     # ── Tray icon ───────────────────────────────────────────────────────────
     def _build_tray(self):
         self.tray = QSystemTrayIcon(self)
         self.tray.setIcon(self._make_icon())
         self.tray.setToolTip("Poweradjust 3")
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            return
 
         menu = QMenu()
+        self._tray_status = QAction("Poweradjust 3", self)
+        self._tray_status.setEnabled(False)
+        menu.addAction(self._tray_status)
+        menu.addSeparator()
+
         show_action = QAction("Show", self)
         show_action.triggered.connect(self._show_window)
         menu.addAction(show_action)
 
         quit_action = QAction("Quit", self)
-        quit_action.triggered.connect(QApplication.quit)
+        quit_action.triggered.connect(self._force_quit)
         menu.addAction(quit_action)
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
 
     def _make_icon(self) -> QIcon:
         return _load_icon()
@@ -402,6 +493,12 @@ class PowerAdjustUI(QMainWindow):
         self.fan_label.setText(f"{fan_pct:.0f}")
         self.status_label.setText(f"Daemon connected  •  last update {now.strftime('%H:%M:%S')}")
 
+        # Update tray tooltip + context menu status (GNOME ignores tooltips)
+        if self.tray:
+            status_text = f"GPU: {temp:.0f}°C  •  Fan: {fan_pct:.0f}%"
+            self.tray.setToolTip(f"Poweradjust 3\n{status_text}")
+            self._tray_status.setText(status_text)
+
         # Sync mode toggle from daemon (block signals to avoid feedback loop)
         is_manual = (mode == "manual")
         if self.mode_toggle.isChecked() != is_manual:
@@ -416,9 +513,9 @@ class PowerAdjustUI(QMainWindow):
             self.temp_curve.setData(x, list(self.temps))
             self.fan_curve.setData(x, list(self.fan_pcts))
 
-            # Auto-scroll x-axis to show last 5 minutes
+            # Auto-scroll x-axis
             now_ts = now.timestamp()
-            self.graph.setXRange(now_ts - GRAPH_WINDOW.total_seconds(), now_ts, padding=0.02)
+            self.graph.setXRange(now_ts - self._graph_window.total_seconds(), now_ts, padding=0.02)
 
         # Update slider if daemon changed speed (not from our slider)
         if abs(fan_pct - self._last_speed_set) > 1.0:
@@ -466,19 +563,17 @@ class PowerAdjustUI(QMainWindow):
     def closeEvent(self, event):
         """Minimize to tray instead of closing if setting is enabled."""
         minimize_to_tray = self.settings.value("minimize_to_tray", True, type=bool)
-        if minimize_to_tray and self.tray.isVisible():
+        if minimize_to_tray and self.tray and self.tray.isVisible():
             event.ignore()
             self.hide()
-            self.tray.showMessage("Poweradjust 3", "Minimized to tray",
-                                  QSystemTrayIcon.MessageIcon.Information, 2000)
         else:
             self.poller.stop()
             event.accept()
 
     def _force_quit(self):
-        self.settings.setValue("minimize_to_tray", True)
         self.poller.stop()
-        self.tray.hide()
+        if self.tray:
+            self.tray.hide()
         QApplication.quit()
 
 
@@ -499,7 +594,11 @@ def main():
     pg.setConfigOption("background", "#0d1117")
     pg.setConfigOption("foreground", "#e6edf3")
 
-    window = PowerAdjustUI(start_in_tray=args.tray)
+    # Respect saved "start in tray" setting (CLI flag overrides)
+    settings = QSettings("Aquacomputer", "PowerAdjust3")
+    start_in_tray = args.tray or settings.value("start_in_tray", False, type=bool)
+
+    window = PowerAdjustUI(start_in_tray=start_in_tray)
     window.show()
 
     sys.exit(app.exec())

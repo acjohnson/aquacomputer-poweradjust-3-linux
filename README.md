@@ -1,279 +1,110 @@
-# Aquacomputer Poweradjust 3 — Linux Fan Speed Controller
+# Poweradjust 3 — Linux Fan Controller
 
-Control an Aquacomputer Poweradjust 3 (USB HID) from Linux. Reverse-engineered
-from USBPcap captures of the official Aquasuite software (Windows).
+Reverse-engineered control for the Aquacomputer Poweradjust 3 (USB HID) on Linux.
+No Aquasuite required.
 
-## Hardware
+![PowerAdjust 3 UI](docs/screenshot.png)
 
-- **Device:** Aquacomputer Poweradjust 3
-- **USB ID:** `0x0C70:0xF0BD`
-- **Linux driver:** `aquacomputer_d5next`
-- **Interface:** `/dev/hidraw0` (or whichever hidraw node is assigned)
-- **Use case:** Voltage-controlled (non-PWM) blower fan
+## What it does
 
-## Requirements
+- **Daemon** — maps GPU temperature to fan speed via a linear curve, with an HTTP API
+- **Desktop UI** — live dual-axis graph, speed slider, tray icon, dark theme
+- **CLI** — one-shot speed changes, config reads, status monitoring
 
-- Linux with `hidraw` support (standard on most distros)
-- Python 3.8+
-- Access to the HID device (either `root` or membership in the `plugdev` group)
-
-### Installation
-
-Add your user to the `plugdev` group (required for non-root access):
+## Quick Start
 
 ```bash
+# 1. Grant device access (one-time, then log out/in)
 sudo usermod -aG plugdev $USER
-```
 
-Log out and back in for the group change to take effect.
-
-### udev rule
-
-Create `/etc/udev/rules.d/99-aquacomputer.rules`:
-
-```
+# 2. Install the udev rule
+sudo tee /etc/udev/rules.d/99-aquacomputer.rules <<'EOF'
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c70", ATTRS{idProduct}=="f0bd", MODE="0660", GROUP="plugdev"
-```
+EOF
+sudo udevadm control --reload-rules && sudo udevadm trigger
 
-Then reload:
-
-```bash
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
-
-## Usage
-
-```bash
-# Set fan speed (0-100%)
-python3 poweradjust3.py --set-speed 75
-
-# Read current config (raw hex dump)
-python3 poweradjust3.py --read-config
-
-# Try to read live status (RPM, temp, voltage)
-python3 poweradjust3.py --status
-
-# Monitor status (polls every N seconds)
-python3 poweradjust3.py --monitor 5
-
-# Use a different device node
-python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
-
-# Combine: set speed then read config
-python3 poweradjust3.py --set-speed 50 --read-config
-
-# Daemon: map GPU temperature to fan speed
+# 3. Run the daemon (maps 30–80 °C → 47–100% fan)
 python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80
 
-# Daemon with custom fan range, poll interval, and HTTP API
-python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 40 --max-temp 75 \
-    --min-pct 25 --max-pct 100 --interval 3 --api-port 8765
+# 4. Launch the UI (auto-installs PySide6 into .venv on first run)
+make ui
 ```
 
-## Protocol
+Or install as a systemd service: `make install`
 
-The Poweradjust 3 exposes a USB HID interface. The report descriptor defines
-four Input reports (no Feature or Output reports), which means:
-
-- **Writes** must go through the output endpoint (`os.write()` on the hidraw fd)
-- **Reads** of config use `HIDIOCGFEATURE` ioctl (the kernel still supports
-  feature report reads even when the descriptor marks them as Input)
-
-### Write: Set Fan Speed
-
-Two sequential writes via `os.write()`:
-
-1. **Speed command** — ReportID `0x04`, 46 bytes:
-
-   | Offset | Size | Value | Description |
-   |--------|------|-------|-------------|
-   | 0 | 1 | `0x04` | Report ID |
-   | 1 | 1 | `0x01` | Flag (always 1 in captures) |
-   | 2 | 1 | `0x00`–`0xFF` | Speed (0 = off, 255 = 100%) |
-   | 3–45 | 43 | `0x00` | Unused (zeros for minimal write) |
-
-2. **Commit** — ReportID `0x01`, 6 bytes:
-
-   ```
-   01 02 00 00 00 00
-   ```
-
-   Sent after every speed write. Likely an acknowledgment/apply trigger.
-
-### Read: Config State
-
-`HIDIOCGFEATURE` ioctl with ReportID `0x03`, 50 bytes.
-
-The config read shows the *stored* configuration. The active speed set via
-ReportID 4 is not reflected here (offset 9–10 remains `0x0000` even while the
-fan is running). Field offsets beyond the report ID are not yet decoded.
-
-### Speed Mapping
-
-The write uses a 0–255 scale:
-
-| Percent | Raw byte |
-|---------|----------|
-| 0% | `0x00` |
-| 20% | `0x33` |
-| 50% | `0x7F` |
-| 80% | `0xCC` |
-| 100% | `0xFF` |
-
-## Daemon Mode
-
-`--daemon` polls GPU temperature via `nvidia-smi` and maps it linearly to fan
-speed. The device is only written when the quantized 0–255 speed byte changes,
-avoiding unnecessary USB traffic.
-
-```
-temp ≤ min-temp  →  min-pct
-temp ≥ max-temp  →  max-pct
-in between       →  linear interpolation
-```
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--gpu-id` | `0` | GPU index or PCI bus ID for `nvidia-smi --id=` (e.g. `0000:83:00.0`) |
-| `--min-temp` | `30` | GPU temp (°C) mapped to min-pct |
-| `--max-temp` | `80` | GPU temp (°C) mapped to max-pct |
-| `--min-pct` | `25` | Fan speed % at min-temp |
-| `--max-pct` | `100` | Fan speed % at max-temp |
-| `--interval` | `5` | Poll interval in seconds |
-| `--api-port` | `8765` | HTTP API port (0 to disable) |
-| `--mode` | `auto` | Initial mode: `auto` (temp-based) or `manual` (fixed speed) |
-| `--manual-pct` | `50` | Fan speed % when in manual mode |
-
-Requires `nvidia-smi` (NVIDIA driver installed).
-
-### Mode Toggle
-
-The daemon supports two operating modes:
-
-- **Auto** (default) — fan speed is mapped from GPU temperature each tick
-- **Manual** — fan speed is held at a fixed percentage (`--manual-pct` or
-  set via API/UI)
-
-Switching modes at runtime:
+## CLI
 
 ```bash
-# Switch to manual at 75%
-curl -X POST http://127.0.0.1:8765/api/mode \
-    -H 'Content-Type: application/json' \
-    -d '{"mode": "manual"}'
-
-# Switch back to auto
-curl -X POST http://127.0.0.1:8765/api/mode \
-    -H 'Content-Type: application/json' \
-    -d '{"mode": "auto"}'
+python3 poweradjust3.py --set-speed 75          # set fan to 75%
+python3 poweradjust3.py --status                # read live status (RPM, temp)
+python3 poweradjust3.py --monitor 5             # poll every 5s
+python3 poweradjust3.py --read-config           # raw hex config dump
+python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 ```
 
-Setting speed via `POST /api/speed` automatically switches to manual mode.
+### Daemon options
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--gpu-id` | `0` | GPU index or PCI bus ID (e.g. `0000:83:00.0`) |
+| `--min-temp` / `--max-temp` | `30` / `80` | Temp range mapped to fan range |
+| `--min-pct` / `--max-pct` | `25` / `100` | Fan % at min/max temp |
+| `--interval` | `5` | Poll interval (seconds) |
+| `--api-port` | `8765` | HTTP API port (0 = disable) |
+| `--mode` | `auto` | Start in `auto` or `manual` mode |
+| `--manual-pct` | `50` | Fixed speed in manual mode |
 
 ## Desktop UI
 
-A PySide6 + PyQtGraph desktop application (`poweradjust3-ui.py`) that connects
-to the daemon's HTTP API for real-time monitoring and fan speed control.
+PySide6 + PyQtGraph app that connects to the daemon's HTTP API.
 
-### Features
+![Manual mode](docs/screenshot_manual.png)
 
-- **Live graph** — dual-axis line chart: GPU temperature (°C, left axis) and
-  fan speed (%) (right axis), 5-minute rolling window
-- **Fan speed slider** — drag to set speed (47–100%); automatically switches
-  the daemon to manual mode
-- **Manual mode toggle** — checkbox to switch between auto (temp-based) and
-  manual (fixed speed) modes; the slider is only enabled in manual mode
-- **Readings panel** — current GPU temp, fan speed, and last update time
-- **Tray icon** — minimize to system tray on close (toggle via QSettings);
-  double-click the tray icon to restore the window
-- **Dark theme** — dark background with accent-colored graph lines
-
-### Launching
+**Features:** live graph (2–15 min window), fan speed slider, manual/auto toggle,
+tray icon with live tooltip, configurable poll interval, dark theme.
 
 ```bash
-# Via make (creates .venv on first run, then launches)
-make ui
-
-# Start minimized to tray
-make ui-tray
-
-# Or directly (auto-bootstraps into .venv if deps are missing)
-./poweradjust3-ui.py
-./poweradjust3-ui.py --tray
+make ui          # normal window
+make ui-tray     # start in tray
+make install-ui  # add desktop launcher entry
 ```
 
-The first run creates a gitignored `.venv/` with PySide6 and pyqtgraph
-(installed via `uv`). Subsequent runs are instant.
-
-### Prerequisites
-
-- The daemon must be running with `--api-port` (default 8765) for the UI to
-  connect. The UI polls `GET /api/status` every 1.5 s and sends
-  `POST /api/speed` when the slider changes and `POST /api/mode` when the
-  Manual checkbox is toggled.
-- PySide6 and pyqtgraph (auto-installed into `.venv/` by `make ui-deps` or
-  on first run of `./poweradjust3-ui.py`)
-
-### Tray Icon Behavior
-
-- Closing the window minimizes to the system tray instead of quitting
-  (controlled by the `minimize_to_tray` QSettings key, default `true`)
-- Double-click the tray icon to restore the window
-- Right-click the tray icon for a context menu (Show / Quit)
+Settings (poll interval, graph window, tray behavior) persist via QSettings.
 
 ## HTTP API
 
-When the daemon runs with `--api-port` (default 8765), it exposes a JSON API
-on `127.0.0.1`:
+Available when the daemon runs with `--api-port` (default 8765):
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/api/health` | Liveness check → `{"ok": true}` |
-| `GET` | `/api/status` | Current state: `gpu_temp`, `fan_pct`, `fan_raw`, `mode`, `manual_pct`, `last_update` |
-| `POST` | `/api/speed` | Set fan speed (auto-switches to manual). Body: `{"pct": 75}` → `{"ok": true, "pct": 75.0, "raw": 191, "mode": "manual"}` |
-| `POST` | `/api/mode` | Switch mode. Body: `{"mode": "auto"}` or `{"mode": "manual"}` → `{"ok": true, "mode": "manual"}` |
-
-### Example
+| Method | Path | Body | Description |
+|--------|------|------|-------------|
+| `GET` | `/api/health` | — | `{"ok": true}` |
+| `GET` | `/api/status` | — | `gpu_temp`, `fan_pct`, `fan_raw`, `mode`, `last_update` |
+| `POST` | `/api/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
+| `POST` | `/api/mode` | `{"mode": "auto"}` | Switch mode |
 
 ```bash
-# Check daemon health
-curl http://127.0.0.1:8765/api/health
-
-# Read current status
-curl http://127.0.0.1:8765/api/status
-
-# Set fan to 75%
-curl -X POST http://127.0.0.1:8765/api/speed \
-    -H 'Content-Type: application/json' \
-    -d '{"pct": 75}'
+curl -X POST http://127.0.0.1:8765/api/speed -H 'Content-Type: application/json' -d '{"pct": 75}'
 ```
 
-## How This Was Reverse-Engineered
+## Protocol (TL;DR)
 
-1. Captured USB traffic on Windows using USBPcap + Wireshark while changing
-   fan speed in Aquasuite
-2. Extracted HID SET_REPORT payloads using `tshark -T pdml` (see
-   `extract_hid.py`)
-3. Identified the write pattern: ReportID 4 (46 bytes) + ReportID 1 commit
-4. Verified on Linux: `os.write()` with the same payloads changes fan speed
+The device uses a 46-byte HID write (ReportID `0x04`) with the speed byte at
+offset 2 (0–255), followed by a 6-byte commit (ReportID `0x01`). Config reads
+use `HIDIOCGFEATURE` with ReportID `0x03`. Reverse-engineered from USBPcap
+captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `poweradjust3.py` | Main CLI tool — set speed, read config, monitor, daemon mode, HTTP API |
-| `poweradjust3-ui.py` | Desktop UI (PySide6 + PyQtGraph) — live graph, fan speed control, tray icon |
-| `poweradjust3.service` | systemd unit for daemon mode |
-| `extract_hid.py` | Development tool — extract HID packets from USBPcap .pcapng files |
-| `analyze_pcapng.py` | Early prototype (superseded by extract_hid.py) |
+| `poweradjust3.py` | CLI + daemon + HTTP API |
+| `poweradjust3-ui.py` | Desktop UI |
+| `poweradjust3.service` | systemd unit |
+| `poweradjust3.desktop` | Desktop launcher |
+| `extract_hid.py` | Dev tool: extract HID packets from .pcapng |
 
 ## Limitations
 
-- **Status reading:** The device does not push periodic input reports when
-  idle. `--status` and `--monitor` will timeout unless the device is actively
-  reporting (e.g., during a firmware update or error condition).
-- **Config write:** Only the speed setpoint is supported. Writing the full
-  config (mode, curve parameters, etc.) is not yet implemented.
-- **Single fan:** The Poweradjust 3 drives one fan. Multi-fan control would
-  require multiple devices.
+- Status reads (`--status`) timeout when the device is idle (no periodic input reports)
+- Only the speed setpoint is writable; full config (curves, modes) not yet supported
+- Single fan per device
