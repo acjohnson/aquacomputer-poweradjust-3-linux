@@ -206,3 +206,40 @@ def test_read_gpu_temp_failure():
     with patch("poweradjust3.subprocess.run", return_value=mock_result):
         with pytest.raises(RuntimeError, match="nvidia-smi failed"):
             poweradjust3.read_gpu_temp("0")
+
+
+# ─── Log level filtering ─────────────────────────────────────────────────────
+
+def test_log_info_shown_at_info_level(capsys):
+    with patch.object(poweradjust3, "_LOG_THRESHOLD", 1):
+        poweradjust3._log("info", "test message")
+    out = capsys.readouterr().out
+    assert "test message" in out
+
+
+def test_log_debug_hidden_at_info_level(capsys):
+    with patch.object(poweradjust3, "_LOG_THRESHOLD", 1):
+        poweradjust3._log("debug", "hidden message")
+    out = capsys.readouterr().out
+    assert "hidden message" not in out
+
+
+def test_log_debug_shown_at_debug_level(capsys):
+    with patch.object(poweradjust3, "_LOG_THRESHOLD", 0):
+        poweradjust3._log("debug", "visible message")
+    out = capsys.readouterr().out
+    assert "visible message" in out
+
+
+def test_log_warn_hidden_at_warn_level(capsys):
+    with patch.object(poweradjust3, "_LOG_THRESHOLD", 2):
+        poweradjust3._log("info", "suppressed")
+    out = capsys.readouterr().out
+    assert "suppressed" not in out
+
+
+def test_log_warn_shown_at_warn_level(capsys):
+    with patch.object(poweradjust3, "_LOG_THRESHOLD", 2):
+        poweradjust3._log("warn", "warning shown")
+    out = capsys.readouterr().out
+    assert "warning shown" in out

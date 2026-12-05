@@ -58,6 +58,18 @@ CONFIG_SPEED_OFFSET = 13
 # Below this percentage the fan physically stops spinning
 MIN_FAN_PCT = 47.0
 
+# Log level: PA3_LOG_LEVEL env var — "debug", "info" (default), or "warn"
+LOG_LEVEL = os.environ.get("PA3_LOG_LEVEL", "info").lower()
+_LOG_THRESHOLDS = {"debug": 0, "info": 1, "warn": 2}
+_LOG_THRESHOLD = _LOG_THRESHOLDS.get(LOG_LEVEL, 1)
+
+
+def _log(level: str, msg: str) -> None:
+    """Print msg if level meets the configured threshold."""
+    if _LOG_THRESHOLDS.get(level, 1) >= _LOG_THRESHOLD:
+        ts = time.strftime("%H:%M:%S")
+        print(f"  [{ts}]  {msg}")
+
 # Status report offsets (50-byte input report) — unverified, device rarely pushes
 ST_TEMP1_OFFSET = 0x01
 ST_TEMP2_OFFSET = 0x03
@@ -112,8 +124,8 @@ def write_speed(fd: int, percent: float) -> None:
         raise ValueError(f"Speed must be 0-100, got {percent}")
 
     if percent < MIN_FAN_PCT:
-        print(f"  Warning: {percent:.0f}% is below the {MIN_FAN_PCT:.0f}% minimum — "
-              f"clamping (fan stops below this).", file=sys.stderr)
+        _log("warn", f"Warning: {percent:.0f}% is below the {MIN_FAN_PCT:.0f}% minimum — "
+                     f"clamping (fan stops below this).")
         percent = MIN_FAN_PCT
 
     raw_speed = _pct_to_raw(percent)
@@ -223,6 +235,12 @@ def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
     raw_speed = _pct_to_raw(pct)
 
     if raw_speed != last_raw:
+        if last_raw is None:
+            _log("info", f"fan set to {pct:.0f}% (raw {raw_speed})")
+        elif raw_speed > last_raw:
+            _log("info", f"fan speed UP   {last_raw} → {raw_speed}  ({pct:.0f}%)")
+        else:
+            _log("info", f"fan speed DOWN {last_raw} → {raw_speed}  ({pct:.0f}%)")
         write_speed(fd, pct)
 
     return raw_speed
@@ -240,10 +258,9 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
         raise ValueError("--min-pct must be less than or equal to --max-pct")
 
     last_raw_speed = None
-    print(f"  Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
-          f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s)")
-    print(f"  Ctrl+C to stop.")
-    print()
+    _log("info", f"Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
+                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s)")
+    _log("info", "Ctrl+C to stop.")
 
     try:
         while True:
@@ -251,9 +268,8 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
             last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
                                           min_pct, max_pct, last_raw_speed)
 
-            ts = time.strftime("%H:%M:%S")
             pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-            print(f"  [{ts}]  GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
+            _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
 
             time.sleep(interval)
     except KeyboardInterrupt:
