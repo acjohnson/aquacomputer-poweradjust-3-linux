@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 
 # ─── HID ioctl definitions ───────────────────────────────────────────────────
 _IOC_READ = 2
@@ -227,6 +228,58 @@ def read_gpu_temp(gpu_id: str) -> float:
     return float(result.stdout.strip())
 
 
+_GPU_HWMON_DRIVERS = ("nvidia", "amdgpu", "i915")
+
+
+def read_gpu_temp_hwmon(gpu_id: str) -> float:
+    """
+    Read GPU temperature from /sys/class/hwmon.
+    gpu_id should be a PCI bus ID like '0000:83:00.0'.
+    Works for NVIDIA, AMD, and Intel GPUs. Returns temperature in °C.
+    """
+    hwmon_base = Path("/sys/class/hwmon")
+    if not hwmon_base.is_dir():
+        raise RuntimeError("hwmon not available")
+    for hwmon in sorted(hwmon_base.glob("hwmon*")):
+        try:
+            name = (hwmon / "name").read_text().strip()
+        except OSError:
+            continue
+        if name not in _GPU_HWMON_DRIVERS:
+            continue
+        # Match PCI bus ID via the device symlink
+        device = hwmon / "device"
+        if not device.exists():
+            continue
+        try:
+            pci_path = device.resolve().as_posix()
+        except OSError:
+            continue
+        if gpu_id in pci_path:
+            try:
+                raw = int((hwmon / "temp1_input").read_text().strip())
+                return raw / 1000.0
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f"hwmon read failed for {gpu_id}: {e}")
+    raise RuntimeError(f"No hwmon GPU device found matching PCI ID {gpu_id}")
+
+
+def read_gpu_temp_auto(gpu_id: str, source: str = "auto") -> float:
+    """
+    Read GPU temperature using the specified source.
+    source: 'auto' (hwmon first, nvidia-smi fallback), 'hwmon', or 'nvidia-smi'.
+    """
+    if source == "nvidia-smi":
+        return read_gpu_temp(gpu_id)
+    if source == "hwmon":
+        return read_gpu_temp_hwmon(gpu_id)
+    # auto: try hwmon first, fall back to nvidia-smi
+    try:
+        return read_gpu_temp_hwmon(gpu_id)
+    except RuntimeError:
+        return read_gpu_temp(gpu_id)
+
+
 def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
                      min_pct: float, max_pct: float) -> float:
     """Map a GPU temperature to a fan percentage via linear interpolation."""
@@ -265,7 +318,8 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                min_pct: float, max_pct: float, interval: int,
                state: "DaemonState | None" = None,
                idle_timeout: int = 0,
-               idle_pct: float | None = None) -> None:
+               idle_pct: float | None = None,
+               gpu_source: str = "auto") -> None:
     """
     Poll GPU temperature and map it linearly to fan speed.
     Only writes to the device when the quantized 0-255 speed byte changes.
@@ -288,14 +342,15 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     is_idle = False
 
     idle_msg = f"  idle {idle_timeout}s → {idle_pct:.0f}%" if idle_timeout > 0 else ""
+    source_msg = f"  source: {gpu_source}" if gpu_source != "auto" else ""
     _log("info", f"Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
-                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}")
+                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}{source_msg}")
     _log("info", "Ctrl+C to stop.")
 
     try:
         while True:
             try:
-                temp = read_gpu_temp(gpu_id)
+                temp = read_gpu_temp_auto(gpu_id, gpu_source)
 
                 if state is not None:
                     with state.lock:
@@ -588,6 +643,11 @@ def main():
         '--idle-pct', type=float, default=None,
         help="Fan speed %% during idle (default: same as --min-pct)"
     )
+    parser.add_argument(
+        '--gpu-source', choices=['auto', 'hwmon', 'nvidia-smi'], default='auto',
+        help="GPU temperature source: auto (hwmon first, nvidia-smi fallback), "
+             "hwmon (/sys/class/hwmon), or nvidia-smi (default: auto)"
+    )
 
     args = parser.parse_args()
 
@@ -640,7 +700,8 @@ def main():
             run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
                        args.min_pct, args.max_pct, args.interval, state,
                        idle_timeout=args.idle_timeout,
-                       idle_pct=args.idle_pct)
+                       idle_pct=args.idle_pct,
+                       gpu_source=args.gpu_source)
     finally:
         os.close(fd)
 

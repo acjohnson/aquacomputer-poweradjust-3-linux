@@ -56,6 +56,7 @@ python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 | `--manual-pct` | `50` | Fixed speed in manual mode |
 | `--idle-timeout` | `600` | Seconds of stable temp before fan drops to idle speed (0 = disable) |
 | `--idle-pct` | *(same as `--min-pct`)* | Fan % during idle mode |
+| `--gpu-source` | `auto` | GPU temp source: `auto` (hwmon → nvidia-smi), `hwmon`, or `nvidia-smi` |
 
 ## Desktop UI
 
