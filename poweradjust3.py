@@ -264,16 +264,19 @@ def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
 def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                min_pct: float, max_pct: float, interval: int,
                state: "DaemonState | None" = None,
-               idle_timeout: int = 0) -> None:
+               idle_timeout: int = 0,
+               idle_pct: float | None = None) -> None:
     """
     Poll GPU temperature and map it linearly to fan speed.
     Only writes to the device when the quantized 0-255 speed byte changes.
 
-    If idle_timeout > 0, the fan is set to 0% after the GPU temperature
+    If idle_timeout > 0, the fan is set to idle_pct after the GPU temperature
     has not risen above the idle baseline for idle_timeout seconds.
     The fan immediately restores to min_pct when temperature exceeds
     the baseline by IDLE_EXIT_THRESHOLD °C.
     """
+    if idle_pct is None:
+        idle_pct = min_pct
     if min_temp >= max_temp:
         raise ValueError("--min-temp must be less than --max-temp")
     if min_pct > max_pct:
@@ -284,7 +287,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     idle_since: float | None = None
     is_idle = False
 
-    idle_msg = f"  idle timeout {idle_timeout}s" if idle_timeout > 0 else ""
+    idle_msg = f"  idle {idle_timeout}s → {idle_pct:.0f}%" if idle_timeout > 0 else ""
     _log("info", f"Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
                  f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}")
     _log("info", "Ctrl+C to stop.")
@@ -306,7 +309,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                     # Manual mode: exit idle if active
                     if is_idle:
                         _log("info", f"IDLE EXIT (manual mode) — GPU {temp:.0f}°C — restoring fan to {min_pct:.0f}%")
-                        write_speed(fd, min_pct, bypass_min=True)
+                        write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
                         last_raw_speed = _pct_to_raw(min_pct)
                         is_idle = False
                         idle_baseline_temp = None
@@ -334,7 +337,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                                 _log("info", f"IDLE EXIT — GPU {temp:.0f}°C > "
                                              f"baseline {idle_baseline_temp:.0f}°C + "
                                              f"{IDLE_EXIT_THRESHOLD}°C — restoring fan to {min_pct:.0f}%")
-                                write_speed(fd, min_pct, bypass_min=True)
+                                write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
                                 last_raw_speed = _pct_to_raw(min_pct)
                                 is_idle = False
                                 idle_baseline_temp = None
@@ -345,10 +348,10 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                                 pct = min_pct
                                 _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
                             else:
-                                # Still idle — fan stays at 0%
-                                pct = 0.0
-                                last_raw_speed = 0
-                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan 0%)")
+                                # Still idle — fan stays at idle_pct
+                                pct = idle_pct
+                                last_raw_speed = _pct_to_raw(idle_pct)
+                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
                         else:
                             # Not idle — track baseline and timeout
                             if idle_baseline_temp is None:
@@ -363,15 +366,15 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                             if idle_since is not None and (time.monotonic() - idle_since) >= idle_timeout:
                                 current_pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
                                 _log("info", f"IDLE ENTER — GPU {temp:.0f}°C stable for "
-                                             f"{idle_timeout}s — fan {current_pct:.0f}% → 0%")
-                                write_speed(fd, 0.0, bypass_min=True)
-                                last_raw_speed = 0
+                                             f"{idle_timeout}s — fan {current_pct:.0f}% → {idle_pct:.0f}%")
+                                write_speed(fd, idle_pct, bypass_min=(idle_pct < MIN_FAN_PCT))
+                                last_raw_speed = _pct_to_raw(idle_pct)
                                 is_idle = True
                                 if state is not None:
                                     with state.lock:
                                         state.is_idle = True
-                                pct = 0.0
-                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan 0%)")
+                                pct = idle_pct
+                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
                             else:
                                 last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
                                                               min_pct, max_pct, last_raw_speed)
@@ -392,6 +395,8 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                         state.last_update = time.monotonic()
             except OSError as e:
                 _log("warn", f"device error: {e} — retrying next tick")
+            except RuntimeError as e:
+                _log("warn", f"GPU read error: {e} — retrying next tick")
 
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -577,7 +582,11 @@ def main():
     )
     parser.add_argument(
         '--idle-timeout', type=int, default=600,
-        help="Seconds of stable GPU temp before fan drops to 0%% (0 to disable, default: 600)"
+        help="Seconds of stable GPU temp before fan drops to idle speed (0 to disable, default: 600)"
+    )
+    parser.add_argument(
+        '--idle-pct', type=float, default=None,
+        help="Fan speed %% during idle (default: same as --min-pct)"
     )
 
     args = parser.parse_args()
@@ -630,7 +639,8 @@ def main():
                 start_api_server(state, args.api_port)
             run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
                        args.min_pct, args.max_pct, args.interval, state,
-                       idle_timeout=args.idle_timeout)
+                       idle_timeout=args.idle_timeout,
+                       idle_pct=args.idle_pct)
     finally:
         os.close(fd)
 
