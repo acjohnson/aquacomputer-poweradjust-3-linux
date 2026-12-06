@@ -434,3 +434,64 @@ def test_api_speed_auto_switches_to_manual():
     assert resp["mode"] == "manual"
     assert state.mode == "manual"
     assert state.manual_pct == 75.0
+
+
+# ─── Idle mode ───────────────────────────────────────────────────────────────
+
+def test_write_speed_bypass_min_zero():
+    """bypass_min=True allows writing 0% without clamping."""
+    mock_fd = MagicMock()
+    with patch("poweradjust3.os.write", side_effect=mock_fd):
+        poweradjust3.write_speed(99, 0.0, bypass_min=True)
+
+    report = mock_fd.call_args_list[0][0][1]
+    assert report[2] == 0  # 0% → raw 0
+
+
+def test_write_speed_bypass_min_25():
+    """bypass_min=True allows writing 25% without clamping to 47%."""
+    mock_fd = MagicMock()
+    with patch("poweradjust3.os.write", side_effect=mock_fd):
+        poweradjust3.write_speed(99, 25.0, bypass_min=True)
+
+    report = mock_fd.call_args_list[0][0][1]
+    assert report[2] == 64  # 25% → raw 64
+
+
+def test_write_speed_no_bypass_still_clamps():
+    """Without bypass_min, 0% is still clamped to 47%."""
+    mock_fd = MagicMock()
+    with patch("poweradjust3.os.write", side_effect=mock_fd):
+        poweradjust3.write_speed(99, 0.0)
+
+    report = mock_fd.call_args_list[0][0][1]
+    assert report[2] == 120  # 47% → raw 120
+
+
+def test_daemon_state_is_idle_default():
+    """DaemonState initializes with is_idle=False."""
+    state = poweradjust3.DaemonState()
+    assert state.is_idle is False
+
+
+def test_api_status_includes_is_idle():
+    """GET /api/status returns is_idle field."""
+    handler_cls, state = _make_api_server()
+    code, body = _request(handler_cls, "GET", "/api/status")
+    assert code == 200
+    assert body["is_idle"] is False
+
+
+def test_api_status_is_idle_true():
+    """GET /api/status reflects is_idle=True when set."""
+    handler_cls, state = _make_api_server()
+    state.is_idle = True
+    code, body = _request(handler_cls, "GET", "/api/status")
+    assert code == 200
+    assert body["is_idle"] is True
+
+
+def test_idle_exit_threshold_constant():
+    """IDLE_EXIT_THRESHOLD is defined and positive."""
+    assert poweradjust3.IDLE_EXIT_THRESHOLD > 0
+    assert poweradjust3.IDLE_EXIT_THRESHOLD == 2.0
