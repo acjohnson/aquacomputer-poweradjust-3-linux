@@ -507,6 +507,7 @@ class PowerAdjustUI(QMainWindow):
         temp = data.get("gpu_temp", 0.0)
         fan_pct = data.get("fan_pct", 0.0)
         mode = data.get("mode", "auto")
+        is_idle = data.get("is_idle", False)
 
         now = datetime.now()
         self.timestamps.append(now)
@@ -516,11 +517,18 @@ class PowerAdjustUI(QMainWindow):
         # Update labels
         self.temp_label.setText(f"{temp:.1f}")
         self.fan_label.setText(f"{fan_pct:.0f}")
-        self.status_label.setText(f"Daemon connected  •  last update {now.strftime('%H:%M:%S')}")
+
+        if is_idle:
+            self.status_label.setText(f"IDLE — fan at 0%  •  last update {now.strftime('%H:%M:%S')}")
+            self.status_label.setStyleSheet("color: #8b949e;")
+        else:
+            self.status_label.setText(f"Daemon connected  •  last update {now.strftime('%H:%M:%S')}")
+            self.status_label.setStyleSheet("")
 
         # Update tray tooltip + context menu status (GNOME ignores tooltips)
         if self.tray:
-            status_text = f"GPU: {temp:.0f}°C  •  Fan: {fan_pct:.0f}%"
+            idle_tag = "  •  IDLE" if is_idle else ""
+            status_text = f"GPU: {temp:.0f}°C  •  Fan: {fan_pct:.0f}%{idle_tag}"
             self.tray.setToolTip(f"Poweradjust 3\n{status_text}")
             self._tray_status.setText(status_text)
 
