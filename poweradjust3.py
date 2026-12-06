@@ -434,6 +434,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
         with state.lock:
             state.gpu_names = {g.id: g.name for g in all_gpus}
             state.gpu_id = target_gpu.id if target_gpu else gpu_id
+            state.all_gpu_ids = [g.id for g in all_gpus]
 
     try:
         while True:
@@ -446,19 +447,33 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                     except (RuntimeError, OSError) as e:
                         _log("debug", f"GPU {gpu.id} read failed: {e}")
 
-                if target_gpu is None or target_gpu.id not in gpu_temps:
-                    _log("warn", "Target GPU not readable — retrying next tick")
-                    time.sleep(interval)
-                    continue
-                temp = gpu_temps[target_gpu.id]
-
+                # Read shared state (allows runtime GPU target switching)
                 if state is not None:
                     with state.lock:
+                        current_gpu_id = state.gpu_id
                         mode = state.mode
                         manual_pct = state.manual_pct
                 else:
+                    current_gpu_id = gpu_id
                     mode = "auto"
                     manual_pct = 50.0
+
+                # Resolve target GPU from current_gpu_id each tick
+                tick_target = None
+                for gpu in all_gpus:
+                    if gpu.id == current_gpu_id or gpu.id.endswith(current_gpu_id):
+                        tick_target = gpu
+                        break
+                if tick_target is None and current_gpu_id.isdigit():
+                    idx = int(current_gpu_id)
+                    if idx < len(all_gpus):
+                        tick_target = all_gpus[idx]
+
+                if tick_target is None or tick_target.id not in gpu_temps:
+                    _log("warn", f"Target GPU {current_gpu_id} not readable — retrying next tick")
+                    time.sleep(interval)
+                    continue
+                temp = gpu_temps[tick_target.id]
 
                 if mode == "manual":
                     # Manual mode: exit idle if active
@@ -573,6 +588,7 @@ class DaemonState:
         self.last_update: float = 0.0
         self.fd: int | None = None
         self.gpu_id: str = "0"
+        self.all_gpu_ids: list[str] = []
         self.mode: str = "auto"       # "auto" or "manual"
         self.manual_pct: float = 50.0  # fixed speed when in manual mode
         self.is_idle: bool = False     # True when fan is at 0% due to idle timeout
@@ -601,6 +617,8 @@ class _APIHandler(BaseHTTPRequestHandler):
                     "gpu_temp": self.state.gpu_temp,
                     "gpu_temps": self.state.gpu_temps,
                     "gpu_names": self.state.gpu_names,
+                    "gpu_id": self.state.gpu_id,
+                    "all_gpu_ids": self.state.all_gpu_ids,
                     "fan_pct": self.state.fan_pct,
                     "fan_raw": self.state.fan_raw,
                     "last_update": self.state.last_update,
@@ -658,6 +676,25 @@ class _APIHandler(BaseHTTPRequestHandler):
                     self.state.fan_pct = self.state.manual_pct
                     self.state.fan_raw = _pct_to_raw(self.state.manual_pct)
                 self._json(200, {"ok": True, "mode": mode})
+        elif self.path == "/api/gpu":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            try:
+                data = json.loads(body)
+                new_gpu_id = str(data["gpu_id"])
+            except (json.JSONDecodeError, KeyError, ValueError):
+                self._json(400, {"error": "expected JSON body: {\"gpu_id\": \"...\"}"})
+                return
+            with self.state.lock:
+                valid_ids = self.state.all_gpu_ids
+                if valid_ids and new_gpu_id not in valid_ids:
+                    # Allow partial match (e.g. "83:00.0" matches "0000:83:00.0")
+                    if not any(vid.endswith(new_gpu_id) or new_gpu_id.endswith(vid) for vid in valid_ids):
+                        self._json(400, {"error": f"unknown gpu_id '{new_gpu_id}', valid: {valid_ids}"})
+                        return
+                self.state.gpu_id = new_gpu_id
+                self.state.last_update = time.monotonic()
+                self._json(200, {"ok": True, "gpu_id": new_gpu_id})
         else:
             self._json(404, {"error": "not found"})
 

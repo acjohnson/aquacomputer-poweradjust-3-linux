@@ -81,9 +81,10 @@ Available when the daemon runs with `--api-port` (default 8765):
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
 | `GET` | `/api/health` | — | `{"ok": true}` |
-| `GET` | `/api/status` | — | `gpu_temp`, `gpu_temps`, `gpu_names`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle` |
+| `GET` | `/api/status` | — | `gpu_temp`, `gpu_temps`, `gpu_names`, `gpu_id`, `all_gpu_ids`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle` |
 | `POST` | `/api/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
 | `POST` | `/api/mode` | `{"mode": "auto"}` | Switch mode |
+| `POST` | `/api/gpu` | `{"gpu_id": "0000:05:00.0"}` | Change fan control target GPU |
 
 ```bash
 curl -X POST http://127.0.0.1:8765/api/speed -H 'Content-Type: application/json' -d '{"pct": 75}'

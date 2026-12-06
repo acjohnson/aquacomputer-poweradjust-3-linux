@@ -36,7 +36,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QSlider, QGroupBox, QSystemTrayIcon, QMenu, QSizePolicy,
-    QFrame, QGridLayout, QCheckBox, QMenuBar,
+    QFrame, QGridLayout, QCheckBox, QMenuBar, QRadioButton, QButtonGroup,
 )
 import pyqtgraph as pg
 
@@ -49,6 +49,9 @@ MAX_POINTS = 900  # 15 min at 1s intervals (worst case for graph window)
 
 MIN_FAN_PCT = 47
 MAX_FAN_PCT = 100
+
+# Color palette for GPU temp curves (cycled if more GPUs)
+GPU_COLORS = ["#00d4aa", "#58a6ff", "#bc8cff", "#f778ba", "#ffd43b", "#69db7c"]
 
 
 def _load_icon() -> QIcon:
@@ -190,6 +193,26 @@ QCheckBox::indicator:checked {
 QCheckBox::indicator:hover {
     border-color: #00ffcc;
 }
+
+QFrame#gpuCard {
+    background-color: #161b22;
+    border: 2px solid #21262d;
+    border-radius: 8px;
+    padding: 8px;
+}
+
+QFrame#gpuCard[selected="true"] {
+    border-color: #00d4aa;
+    background-color: #0d2624;
+}
+
+QFrame#gpuCard:hover {
+    border-color: #30363d;
+}
+
+QFrame#gpuCard[selected="true"]:hover {
+    border-color: #00ffcc;
+}
 """
 
 
@@ -245,6 +268,17 @@ class PowerAdjustUI(QMainWindow):
         self.temps: deque[float] = deque(maxlen=MAX_POINTS)
         self.fan_pcts: deque[float] = deque(maxlen=MAX_POINTS)
 
+        # Multi-GPU state
+        self._gpu_ids: list[str] = []
+        self._gpu_names: dict[str, str] = {}
+        self._gpu_curves: dict[str, object] = {}
+        self._gpu_temp_history: dict[str, deque] = {}
+        self._gpu_cards: dict[str, QFrame] = {}
+        self._gpu_temp_labels: dict[str, QLabel] = {}
+        self._gpu_buttons: dict[str, QRadioButton] = {}
+        self._gpu_button_group: QButtonGroup | None = None
+        self._selected_gpu_id: str = ""
+
         self._build_ui()
         self._build_menubar()
         self._build_tray()
@@ -291,6 +325,15 @@ class PowerAdjustUI(QMainWindow):
 
         layout.addWidget(readings)
 
+        # ── GPU selector ──
+        self.gpu_selector = QGroupBox("GPU")
+        self._gpu_layout = QHBoxLayout(self.gpu_selector)
+        self._gpu_layout.setSpacing(10)
+        self._gpu_layout.setContentsMargins(8, 4, 8, 4)
+        self._gpu_button_group = QButtonGroup(self)
+        self._gpu_button_group.setExclusive(True)
+        layout.addWidget(self.gpu_selector)
+
         # ── Graph ──
         self.graph = pg.PlotWidget()
         self.graph.setBackground("#0d1117")
@@ -312,10 +355,6 @@ class PowerAdjustUI(QMainWindow):
         self.fan_curve = self.graph.plot(
             pen=pg.mkPen(color="#ff9f43", width=2),
             name="Fan Speed",
-        )
-        self.temp_curve = self.graph.plot(
-            pen=pg.mkPen(color="#00d4aa", width=2),
-            name="GPU Temp",
         )
         self.graph.addLegend(offset=(10, 10), labelSize=11)
 
@@ -508,15 +547,37 @@ class PowerAdjustUI(QMainWindow):
         fan_pct = data.get("fan_pct", 0.0)
         mode = data.get("mode", "auto")
         is_idle = data.get("is_idle", False)
+        gpu_temps: dict[str, float] = data.get("gpu_temps", {})
+        gpu_names: dict[str, str] = data.get("gpu_names", {})
+        gpu_id: str = data.get("gpu_id", "")
+        all_gpu_ids: list[str] = data.get("all_gpu_ids", [])
 
         now = datetime.now()
         self.timestamps.append(now)
         self.temps.append(temp)
         self.fan_pcts.append(fan_pct)
 
-        # Update labels
+        # Populate GPU selector on first data with GPU list
+        if all_gpu_ids and not self._gpu_ids:
+            self._populate_gpu_selector(all_gpu_ids, gpu_names, gpu_id)
+
+        # Update per-GPU temp labels and history
+        for gid, gtemp in gpu_temps.items():
+            if gid in self._gpu_temp_labels:
+                self._gpu_temp_labels[gid].setText(f"{gtemp:.1f}°C")
+            if gid in self._gpu_temp_history:
+                self._gpu_temp_history[gid].append(gtemp)
+
+        # Update main labels (shows the selected/target GPU)
         self.temp_label.setText(f"{temp:.1f}")
         self.fan_label.setText(f"{fan_pct:.0f}")
+
+        # Update temp unit label to show which GPU
+        if gpu_id and gpu_id in self._gpu_names:
+            short_name = self._gpu_names[gpu_id]
+            self.temp_unit.setText(f"°C {short_name}")
+        else:
+            self.temp_unit.setText("°C GPU")
 
         if is_idle:
             self.status_label.setText(f"IDLE — fan at 0%  •  last update {now.strftime('%H:%M:%S')}")
@@ -540,11 +601,32 @@ class PowerAdjustUI(QMainWindow):
             self.mode_toggle.blockSignals(False)
             self.slider.setEnabled(is_manual)
 
+        # Sync GPU selection from daemon (in case it changed externally)
+        if gpu_id and gpu_id != self._selected_gpu_id and gpu_id in self._gpu_buttons:
+            self._selected_gpu_id = gpu_id
+            for gid, btn in self._gpu_buttons.items():
+                btn.blockSignals(True)
+                btn.setChecked(gid == gpu_id)
+                btn.blockSignals(False)
+                card = self._gpu_cards.get(gid)
+                if card:
+                    card.setProperty("selected", "true" if gid == gpu_id else "false")
+                    card.style().unpolish(card)
+                    card.style().polish(card)
+
         # Update graph
         if len(self.timestamps) > 1:
             x = [t.timestamp() for t in self.timestamps]
-            self.temp_curve.setData(x, list(self.temps))
             self.fan_curve.setData(x, list(self.fan_pcts))
+
+            # Update per-GPU temp curves
+            for gid, curve in self._gpu_curves.items():
+                history = self._gpu_temp_history.get(gid)
+                if history and len(history) > 1:
+                    # Align x-axis: history may be shorter than timestamps
+                    offset = len(self.timestamps) - len(history)
+                    x_aligned = [t.timestamp() for t in list(self.timestamps)[offset:]]
+                    curve.setData(x_aligned, list(history))
 
             # Auto-scroll x-axis
             now_ts = now.timestamp()
@@ -590,6 +672,124 @@ class PowerAdjustUI(QMainWindow):
         req = QNetworkRequest(url)
         req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         body = json.dumps({"mode": mode}).encode()
+        self._nam.post(req, body)
+
+    # ── GPU selection ───────────────────────────────────────────────────────
+    def _populate_gpu_selector(self, gpu_ids: list[str], gpu_names: dict[str, str], selected_id: str):
+        """Create GPU cards and graph curves when the GPU list first arrives."""
+        self._gpu_ids = gpu_ids
+        self._gpu_names = gpu_names
+        self._selected_gpu_id = selected_id
+
+        # Clear existing cards
+        while self._gpu_layout.count():
+            item = self._gpu_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        self._gpu_cards.clear()
+        self._gpu_temp_labels.clear()
+        self._gpu_buttons.clear()
+        self._gpu_button_group = QButtonGroup(self)
+        self._gpu_button_group.setExclusive(True)
+
+        # Create a card per GPU
+        for i, gpu_id in enumerate(gpu_ids):
+            color = GPU_COLORS[i % len(GPU_COLORS)]
+            name = gpu_names.get(gpu_id, gpu_id)
+            card = self._make_gpu_card(gpu_id, name, color)
+            self._gpu_layout.addWidget(card)
+            self._gpu_temp_history[gpu_id] = deque(maxlen=MAX_POINTS)
+
+            # Create graph curve for this GPU
+            curve = self.graph.plot(
+                pen=pg.mkPen(color=color, width=2),
+                name=name,
+            )
+            self._gpu_curves[gpu_id] = curve
+
+        self._gpu_layout.addStretch()
+        self.graph.replot()
+
+        # Select the current target GPU
+        if selected_id in self._gpu_buttons:
+            self._gpu_buttons[selected_id].setChecked(True)
+        elif self._gpu_buttons:
+            first_id = next(iter(self._gpu_buttons))
+            self._gpu_buttons[first_id].setChecked(True)
+
+    def _make_gpu_card(self, gpu_id: str, name: str, color: str) -> QFrame:
+        """Build a single GPU selection card."""
+        card = QFrame()
+        card.setObjectName("gpuCard")
+        card.setProperty("selected", "false")
+        card.setCursor(Qt.CursorShape.PointingHandCursor)
+        card.setMinimumWidth(160)
+
+        vlayout = QVBoxLayout(card)
+        vlayout.setContentsMargins(12, 8, 12, 8)
+        vlayout.setSpacing(2)
+
+        # Top row: color dot + name
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        dot = QLabel()
+        dot.setFixedSize(10, 10)
+        dot.setStyleSheet(
+            f"background-color: {color}; border-radius: 5px;"
+        )
+        name_label = QLabel(name)
+        name_label.setStyleSheet("font-weight: bold; font-size: 13px;")
+        name_label.setToolTip(gpu_id)
+        top_row.addWidget(dot)
+        top_row.addWidget(name_label, stretch=1)
+        vlayout.addLayout(top_row)
+
+        # PCI ID (short form)
+        pci_short = gpu_id.split(":")[-2] + ":" + gpu_id.split(":")[-1] if ":" in gpu_id else gpu_id
+        pci_label = QLabel(pci_short)
+        pci_label.setStyleSheet("color: #8b949e; font-size: 11px;")
+        vlayout.addWidget(pci_label)
+
+        # Temp (large, colored)
+        temp_label = QLabel("--")
+        temp_label.setStyleSheet(f"font-size: 22px; font-weight: bold; color: {color};")
+        vlayout.addWidget(temp_label)
+        self._gpu_temp_labels[gpu_id] = temp_label
+
+        # Hidden radio button for selection (clicking the card toggles it)
+        btn = QRadioButton()
+        btn.setVisible(False)
+        btn.setChecked(False)
+        btn.toggled.connect(lambda checked, gid=gpu_id: self._on_gpu_card_toggled(gid, checked))
+        self._gpu_button_group.addButton(btn)
+        self._gpu_buttons[gpu_id] = btn
+
+        # Click on card selects the radio button
+        card.mousePressEvent = lambda event, b=btn: b.click()  # type: ignore[assignment]
+
+        self._gpu_cards[gpu_id] = card
+        return card
+
+    def _on_gpu_card_toggled(self, gpu_id: str, checked: bool):
+        """Update card border styling and send GPU selection to daemon."""
+        card = self._gpu_cards.get(gpu_id)
+        if card:
+            card.setProperty("selected", "true" if checked else "false")
+            card.style().unpolish(card)
+            card.style().polish(card)
+
+        if checked:
+            self._selected_gpu_id = gpu_id
+            self.settings.setValue("selected_gpu_id", gpu_id)
+            self._send_gpu(gpu_id)
+
+    def _send_gpu(self, gpu_id: str):
+        """Send GPU target change to daemon via HTTP POST."""
+        url = f"http://{API_HOST}:{API_PORT}/api/gpu"
+        req = QNetworkRequest(url)
+        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        body = json.dumps({"gpu_id": gpu_id}).encode()
         self._nam.post(req, body)
 
     # ── Window events ───────────────────────────────────────────────────────
