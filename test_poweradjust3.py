@@ -190,8 +190,9 @@ def test_read_gpu_temp_success():
     mock_result = MagicMock()
     mock_result.returncode = 0
     mock_result.stdout = "60\n"
+    gpu = poweradjust3.GpuInfo(id="0", name="Test GPU", sources=["nvidia-smi"])
     with patch("poweradjust3.subprocess.run", return_value=mock_result) as mock_run:
-        temp = poweradjust3.read_gpu_temp("0")
+        temp = poweradjust3.read_gpu_temp(gpu)
     assert temp == 60.0
     mock_run.assert_called_once()
     cmd = mock_run.call_args[0][0]
@@ -203,9 +204,10 @@ def test_read_gpu_temp_failure():
     mock_result = MagicMock()
     mock_result.returncode = 1
     mock_result.stderr = "GPU is not available\n"
+    gpu = poweradjust3.GpuInfo(id="0", name="Test GPU", sources=["nvidia-smi"])
     with patch("poweradjust3.subprocess.run", return_value=mock_result):
         with pytest.raises(RuntimeError, match="nvidia-smi failed"):
-            poweradjust3.read_gpu_temp("0")
+            poweradjust3.read_gpu_temp(gpu)
 
 
 # ─── Log level filtering ─────────────────────────────────────────────────────
@@ -491,7 +493,16 @@ def test_api_status_is_idle_true():
     assert body["is_idle"] is True
 
 
-def test_idle_exit_threshold_constant():
-    """IDLE_EXIT_THRESHOLD is defined and positive."""
-    assert poweradjust3.IDLE_EXIT_THRESHOLD > 0
-    assert poweradjust3.IDLE_EXIT_THRESHOLD == 2.0
+def test_api_status_includes_gpu_utilization():
+    """GET /api/status returns gpu_utilization field."""
+    handler_cls, state = _make_api_server()
+    state.gpu_utilization = 42.0
+    code, body = _request(handler_cls, "GET", "/api/status")
+    assert code == 200
+    assert body["gpu_utilization"] == 42.0
+
+
+def test_idle_constants():
+    """IDLE_UTIL_THRESHOLD and IDLE_TEMP_FLOOR are defined with expected values."""
+    assert poweradjust3.IDLE_UTIL_THRESHOLD == 5
+    assert poweradjust3.IDLE_TEMP_FLOOR == 45.0

@@ -63,8 +63,11 @@ CONFIG_SPEED_OFFSET = 13
 # Below this percentage the fan physically stops spinning
 MIN_FAN_PCT = 47.0
 
-# Temperature rise (°C) above idle baseline required to exit idle mode
-IDLE_EXIT_THRESHOLD = 2.0
+# GPU utilization (%) below which the GPU is considered inactive
+IDLE_UTIL_THRESHOLD = 5
+
+# Temperature (°C) above which idle mode is never entered (safety floor)
+IDLE_TEMP_FLOOR = 45.0
 
 # Snap to min_pct when computed value is within this many percentage points
 SNAP_THRESHOLD_PCT = 8.0
@@ -327,6 +330,22 @@ def read_gpu_temp_nvidia_smi(gpu_id: str) -> float:
     return float(result.stdout.strip())
 
 
+def read_gpu_utilization(gpu_id: str) -> float | None:
+    """Read GPU utilization (%) via nvidia-smi. Returns None on failure."""
+    try:
+        cmd = [
+            "nvidia-smi", f"--id={gpu_id}",
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            return None
+        return float(result.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
 def read_gpu_temp(gpu: GpuInfo) -> float:
     """Read GPU temperature, trying each available source (hwmon first, then nvidia-smi)."""
     errors = []
@@ -384,10 +403,10 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     Poll all GPU temperatures and map the selected GPU's temp linearly to fan speed.
     Only writes to the device when the quantized 0-255 speed byte changes.
 
-    If idle_timeout > 0, the fan is set to idle_pct after the GPU temperature
-    has not risen above the idle baseline for idle_timeout seconds.
-    The fan immediately restores to min_pct when temperature exceeds
-    the baseline by IDLE_EXIT_THRESHOLD °C.
+    If idle_timeout > 0, the fan is set to idle_pct after GPU utilization stays
+    below IDLE_UTIL_THRESHOLD% AND temperature stays below IDLE_TEMP_FLOOR for
+    idle_timeout consecutive seconds. Idle exits immediately when utilization
+    rises above the threshold or temperature exceeds the floor.
     """
     if idle_pct is None:
         idle_pct = min_pct
@@ -417,8 +436,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
         target_gpu = all_gpus[0]
 
     last_raw_speed = None
-    idle_baseline_temp: float | None = None
-    idle_since: float | None = None
+    idle_since: float | None = None  # monotonic time when idle conditions first became true
     is_idle = False
 
     idle_msg = f"  idle {idle_timeout}s → {idle_pct:.0f}%" if idle_timeout > 0 else ""
@@ -475,6 +493,9 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                     continue
                 temp = gpu_temps[tick_target.id]
 
+                # Read GPU utilization for idle detection
+                util = read_gpu_utilization(tick_target.id)
+
                 if mode == "manual":
                     # Manual mode: exit idle if active
                     if is_idle:
@@ -482,7 +503,6 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                         write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
                         last_raw_speed = _pct_to_raw(min_pct)
                         is_idle = False
-                        idle_baseline_temp = None
                         idle_since = None
                         if state is not None:
                             with state.lock:
@@ -502,15 +522,13 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                     # Auto mode: handle idle logic
                     if idle_timeout > 0:
                         if is_idle:
-                            # Check if temperature has risen enough to exit idle
-                            if temp > idle_baseline_temp + IDLE_EXIT_THRESHOLD:
-                                _log("info", f"IDLE EXIT — GPU {temp:.0f}°C > "
-                                             f"baseline {idle_baseline_temp:.0f}°C + "
-                                             f"{IDLE_EXIT_THRESHOLD}°C — restoring fan to {min_pct:.0f}%")
+                            # Exit idle if GPU is active or hot
+                            if (util is not None and util >= IDLE_UTIL_THRESHOLD) or temp >= IDLE_TEMP_FLOOR:
+                                reason = f"util {util:.0f}%" if (util is not None and util >= IDLE_UTIL_THRESHOLD) else f"temp {temp:.0f}°C"
+                                _log("info", f"IDLE EXIT — {reason} — restoring fan to {min_pct:.0f}%")
                                 write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
                                 last_raw_speed = _pct_to_raw(min_pct)
                                 is_idle = False
-                                idle_baseline_temp = None
                                 idle_since = None
                                 if state is not None:
                                     with state.lock:
@@ -523,29 +541,31 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                                 last_raw_speed = _pct_to_raw(idle_pct)
                                 _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
                         else:
-                            # Not idle — track baseline and timeout
-                            if idle_baseline_temp is None:
-                                idle_baseline_temp = temp
-                                idle_since = time.monotonic()
-                            elif temp > idle_baseline_temp:
-                                # Temperature rose — reset baseline
-                                idle_baseline_temp = temp
-                                idle_since = time.monotonic()
-
-                            # Check if idle timeout has elapsed
-                            if idle_since is not None and (time.monotonic() - idle_since) >= idle_timeout:
-                                current_pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                                _log("info", f"IDLE ENTER — GPU {temp:.0f}°C stable for "
-                                             f"{idle_timeout}s — fan {current_pct:.0f}% → {idle_pct:.0f}%")
-                                write_speed(fd, idle_pct, bypass_min=(idle_pct < MIN_FAN_PCT))
-                                last_raw_speed = _pct_to_raw(idle_pct)
-                                is_idle = True
-                                if state is not None:
-                                    with state.lock:
-                                        state.is_idle = True
-                                pct = idle_pct
-                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
+                            # Not idle — check if GPU is idle (low util + cool)
+                            if util is not None and util < IDLE_UTIL_THRESHOLD and temp < IDLE_TEMP_FLOOR:
+                                if idle_since is None:
+                                    idle_since = time.monotonic()
+                                elif (time.monotonic() - idle_since) >= idle_timeout:
+                                    current_pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+                                    _log("info", f"IDLE ENTER — GPU {temp:.0f}°C, util {util:.0f}% "
+                                                 f"for {idle_timeout}s — fan {current_pct:.0f}% → {idle_pct:.0f}%")
+                                    write_speed(fd, idle_pct, bypass_min=(idle_pct < MIN_FAN_PCT))
+                                    last_raw_speed = _pct_to_raw(idle_pct)
+                                    is_idle = True
+                                    if state is not None:
+                                        with state.lock:
+                                            state.is_idle = True
+                                    pct = idle_pct
+                                    _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
+                                else:
+                                    # Waiting for idle timeout — normal auto mode
+                                    last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
+                                                                  min_pct, max_pct, last_raw_speed)
+                                    pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+                                    _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
                             else:
+                                # GPU is active or hot — reset idle timer
+                                idle_since = None
                                 last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
                                                               min_pct, max_pct, last_raw_speed)
                                 pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
@@ -560,6 +580,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                 if state is not None:
                     with state.lock:
                         state.gpu_temp = temp
+                        state.gpu_utilization = util
                         state.gpu_temps = gpu_temps
                         state.fan_pct = pct
                         state.fan_raw = last_raw_speed
@@ -592,6 +613,7 @@ class DaemonState:
         self.mode: str = "auto"       # "auto" or "manual"
         self.manual_pct: float = 50.0  # fixed speed when in manual mode
         self.is_idle: bool = False     # True when fan is at 0% due to idle timeout
+        self.gpu_utilization: float | None = None  # GPU utilization % (None if unreadable)
 
 
 class _APIHandler(BaseHTTPRequestHandler):
@@ -625,6 +647,7 @@ class _APIHandler(BaseHTTPRequestHandler):
                     "mode": self.state.mode,
                     "manual_pct": self.state.manual_pct,
                     "is_idle": self.state.is_idle,
+                    "gpu_utilization": self.state.gpu_utilization,
                 })
         else:
             self._json(404, {"error": "not found"})
@@ -779,7 +802,7 @@ def main():
     )
     parser.add_argument(
         '--idle-timeout', type=int, default=600,
-        help="Seconds of stable GPU temp before fan drops to idle speed (0 to disable, default: 600)"
+        help="Seconds of low GPU utilization (<5%) and cool temp (<45°C) before fan drops to idle speed (0 to disable, default: 600)"
     )
     parser.add_argument(
         '--idle-pct', type=float, default=None,
