@@ -802,7 +802,7 @@ def main():
     )
     parser.add_argument(
         '--idle-timeout', type=int, default=600,
-        help="Seconds of low GPU utilization (<5%) and cool temp (<45°C) before fan drops to idle speed (0 to disable, default: 600)"
+        help="Seconds of low GPU utilization (<5%%) and cool temp (<45°C) before fan drops to idle speed (0 to disable, default: 600)"
     )
     parser.add_argument(
         '--idle-pct', type=float, default=None,
