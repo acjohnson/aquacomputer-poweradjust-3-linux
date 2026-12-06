@@ -24,6 +24,7 @@ except ImportError:
 
 import argparse
 import json
+import shutil
 import time
 import urllib.request
 from collections import deque
@@ -255,8 +256,6 @@ class PowerAdjustUI(QMainWindow):
         self.poller.error_occurred.connect(self._on_poll_error)
         self.poller.start()
 
-        if start_in_tray and self.tray:
-            self.showMinimized()
 
     # ── UI construction ─────────────────────────────────────────────────────
     def _build_ui(self):
@@ -389,6 +388,13 @@ class PowerAdjustUI(QMainWindow):
         self.start_in_tray_action.toggled.connect(self._on_start_in_tray_toggled)
         settings_menu.addAction(self.start_in_tray_action)
 
+        # Autostart (checkable)
+        self.autostart_action = QAction("&Autostart", self)
+        self.autostart_action.setCheckable(True)
+        self.autostart_action.setChecked(self._autostart_enabled())
+        self.autostart_action.toggled.connect(self._on_autostart_toggled)
+        settings_menu.addAction(self.autostart_action)
+
         settings_menu.addSeparator()
 
         # Poll interval submenu
@@ -428,6 +434,20 @@ class PowerAdjustUI(QMainWindow):
 
     def _on_start_in_tray_toggled(self, checked: bool):
         self.settings.setValue("start_in_tray", checked)
+
+    def _autostart_enabled(self) -> bool:
+        return os.path.exists(os.path.expanduser("~/.config/autostart/poweradjust3.desktop"))
+
+    def _on_autostart_toggled(self, checked: bool):
+        autostart_dir = os.path.expanduser("~/.config/autostart")
+        dest = os.path.join(autostart_dir, "poweradjust3.desktop")
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poweradjust3.desktop")
+        if checked:
+            os.makedirs(autostart_dir, exist_ok=True)
+            shutil.copy2(src, dest)
+        else:
+            if os.path.exists(dest):
+                os.remove(dest)
 
     def _set_poll_interval(self, ms: int):
         self._poll_interval_ms = ms
@@ -604,7 +624,10 @@ def main():
     start_in_tray = args.tray or settings.value("start_in_tray", False, type=bool)
 
     window = PowerAdjustUI(start_in_tray=start_in_tray)
-    window.show()
+    if start_in_tray and window.tray:
+        window.hide()
+    else:
+        window.show()
 
     sys.exit(app.exec())
 
