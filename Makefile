@@ -24,7 +24,7 @@ test: ## Run the test suite
 	$(PYTEST) test_poweradjust3.py -v
 
 run: ## Run the daemon in the foreground (Ctrl+C to stop)
-	$(PYTHON) poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80 --min-pct 47 --max-pct 100 --interval 5
+	$(PYTHON) poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80 --min-pct 47 --max-pct 100 --interval 5 --idle-timeout 600
 
 status: ## Show daemon service status
 	systemctl status $(SVC_NAME)

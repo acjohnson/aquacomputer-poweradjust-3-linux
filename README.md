@@ -8,6 +8,7 @@ No Aquasuite required.
 ## What it does
 
 - **Daemon** — maps GPU temperature to fan speed via a linear curve, with an HTTP API
+- **Idle mode** — drops fan to 0% after a configurable timeout of stable temperature
 - **Desktop UI** — live dual-axis graph, speed slider, tray icon, dark theme
 - **CLI** — one-shot speed changes, config reads, status monitoring
 
@@ -53,6 +54,7 @@ python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 | `--api-port` | `8765` | HTTP API port (0 = disable) |
 | `--mode` | `auto` | Start in `auto` or `manual` mode |
 | `--manual-pct` | `50` | Fixed speed in manual mode |
+| `--idle-timeout` | `600` | Seconds of stable temp before fan drops to 0% (0 = disable) |
 
 ## Desktop UI
 
@@ -78,7 +80,7 @@ Available when the daemon runs with `--api-port` (default 8765):
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
 | `GET` | `/api/health` | — | `{"ok": true}` |
-| `GET` | `/api/status` | — | `gpu_temp`, `fan_pct`, `fan_raw`, `mode`, `last_update` |
+| `GET` | `/api/status` | — | `gpu_temp`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle` |
 | `POST` | `/api/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
 | `POST` | `/api/mode` | `{"mode": "auto"}` | Switch mode |
 
