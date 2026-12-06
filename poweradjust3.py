@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -215,28 +216,78 @@ def show_config(fd: int) -> None:
 
 
 # ─── Daemon: GPU-temp-driven fan control ─────────────────────────────────────
-def read_gpu_temp(gpu_id: str) -> float:
-    """Read GPU temperature via nvidia-smi. Returns temperature in °C."""
-    cmd = [
-        "nvidia-smi", f"--id={gpu_id}",
-        "--query-gpu=temperature.gpu",
-        "--format=csv,noheader,nounits",
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-    if result.returncode != 0:
-        raise RuntimeError(f"nvidia-smi failed: {result.stderr.strip()}")
-    return float(result.stdout.strip())
-
-
 _GPU_HWMON_DRIVERS = ("nvidia", "amdgpu", "i915")
 
 
+@dataclass
+class GpuInfo:
+    """A discovered GPU with its available temperature sources."""
+    id: str              # PCI bus ID, e.g. "0000:83:00.0"
+    name: str            # e.g. "Tesla P40"
+    sources: list[str]   # available sources: "nvidia-smi", "hwmon"
+
+
+def _enumerate_nvidia_smi() -> list[GpuInfo]:
+    """Discover GPUs via nvidia-smi."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,pci.bus_id",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    gpus = []
+    for line in result.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3:
+            gpus.append(GpuInfo(id=parts[2], name=parts[1], sources=["nvidia-smi"]))
+    return gpus
+
+
+def _enumerate_hwmon() -> list[GpuInfo]:
+    """Discover GPUs via /sys/class/hwmon."""
+    hwmon_base = Path("/sys/class/hwmon")
+    if not hwmon_base.is_dir():
+        return []
+    gpus = []
+    for hwmon in sorted(hwmon_base.glob("hwmon*")):
+        try:
+            name = (hwmon / "name").read_text().strip()
+        except OSError:
+            continue
+        if name not in _GPU_HWMON_DRIVERS:
+            continue
+        device = hwmon / "device"
+        if not device.exists():
+            continue
+        try:
+            pci_path = device.resolve().as_posix()
+        except OSError:
+            continue
+        pci_id = pci_path.rstrip("/").split("/")[-1]
+        gpus.append(GpuInfo(id=pci_id, name=name, sources=["hwmon"]))
+    return gpus
+
+
+def enumerate_gpus() -> list[GpuInfo]:
+    """Discover all GPUs from all available sources, merging duplicates."""
+    seen: dict[str, GpuInfo] = {}
+    for gpu in _enumerate_nvidia_smi() + _enumerate_hwmon():
+        if gpu.id in seen:
+            if "hwmon" not in seen[gpu.id].sources:
+                seen[gpu.id].sources.append("hwmon")
+            if seen[gpu.id].name in _GPU_HWMON_DRIVERS and gpu.name not in _GPU_HWMON_DRIVERS:
+                seen[gpu.id].name = gpu.name
+        else:
+            seen[gpu.id] = GpuInfo(id=gpu.id, name=gpu.name, sources=list(gpu.sources))
+    return list(seen.values())
+
+
 def read_gpu_temp_hwmon(gpu_id: str) -> float:
-    """
-    Read GPU temperature from /sys/class/hwmon.
-    gpu_id should be a PCI bus ID like '0000:83:00.0'.
-    Works for NVIDIA, AMD, and Intel GPUs. Returns temperature in °C.
-    """
+    """Read GPU temperature from /sys/class/hwmon. gpu_id should be a PCI bus ID."""
     hwmon_base = Path("/sys/class/hwmon")
     if not hwmon_base.is_dir():
         raise RuntimeError("hwmon not available")
@@ -247,7 +298,6 @@ def read_gpu_temp_hwmon(gpu_id: str) -> float:
             continue
         if name not in _GPU_HWMON_DRIVERS:
             continue
-        # Match PCI bus ID via the device symlink
         device = hwmon / "device"
         if not device.exists():
             continue
@@ -264,20 +314,31 @@ def read_gpu_temp_hwmon(gpu_id: str) -> float:
     raise RuntimeError(f"No hwmon GPU device found matching PCI ID {gpu_id}")
 
 
-def read_gpu_temp_auto(gpu_id: str, source: str = "auto") -> float:
-    """
-    Read GPU temperature using the specified source.
-    source: 'auto' (hwmon first, nvidia-smi fallback), 'hwmon', or 'nvidia-smi'.
-    """
-    if source == "nvidia-smi":
-        return read_gpu_temp(gpu_id)
-    if source == "hwmon":
-        return read_gpu_temp_hwmon(gpu_id)
-    # auto: try hwmon first, fall back to nvidia-smi
-    try:
-        return read_gpu_temp_hwmon(gpu_id)
-    except RuntimeError:
-        return read_gpu_temp(gpu_id)
+def read_gpu_temp_nvidia_smi(gpu_id: str) -> float:
+    """Read GPU temperature via nvidia-smi. Returns temperature in °C."""
+    cmd = [
+        "nvidia-smi", f"--id={gpu_id}",
+        "--query-gpu=temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(f"nvidia-smi failed: {result.stderr.strip()}")
+    return float(result.stdout.strip())
+
+
+def read_gpu_temp(gpu: GpuInfo) -> float:
+    """Read GPU temperature, trying each available source (hwmon first, then nvidia-smi)."""
+    errors = []
+    for source in gpu.sources:
+        try:
+            if source == "hwmon":
+                return read_gpu_temp_hwmon(gpu.id)
+            elif source == "nvidia-smi":
+                return read_gpu_temp_nvidia_smi(gpu.id)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            errors.append(f"{source}: {e}")
+    raise RuntimeError(f"All sources failed for {gpu.id}: {'; '.join(errors)}")
 
 
 def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
@@ -318,10 +379,9 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                min_pct: float, max_pct: float, interval: int,
                state: "DaemonState | None" = None,
                idle_timeout: int = 0,
-               idle_pct: float | None = None,
-               gpu_source: str = "auto") -> None:
+               idle_pct: float | None = None) -> None:
     """
-    Poll GPU temperature and map it linearly to fan speed.
+    Poll all GPU temperatures and map the selected GPU's temp linearly to fan speed.
     Only writes to the device when the quantized 0-255 speed byte changes.
 
     If idle_timeout > 0, the fan is set to idle_pct after the GPU temperature
@@ -336,21 +396,61 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
     if min_pct > max_pct:
         raise ValueError("--min-pct must be less than or equal to --max-pct")
 
+    # Enumerate all GPUs at startup
+    all_gpus = enumerate_gpus()
+    if not all_gpus:
+        _log("warn", "No GPUs detected — daemon will retry each tick")
+
+    # Find the fan-control target GPU
+    target_gpu = None
+    for gpu in all_gpus:
+        if gpu.id == gpu_id or gpu.id.endswith(gpu_id):
+            target_gpu = gpu
+            break
+    if target_gpu is None:
+        # Try matching by nvidia-smi index (e.g. "0" matches first GPU)
+        if gpu_id.isdigit() and int(gpu_id) < len(all_gpus):
+            target_gpu = all_gpus[int(gpu_id)]
+    if target_gpu is None and all_gpus:
+        _log("warn", f"GPU {gpu_id} not found in enumerated GPUs: "
+                     f"{[g.id for g in all_gpus]} — using first GPU")
+        target_gpu = all_gpus[0]
+
     last_raw_speed = None
     idle_baseline_temp: float | None = None
     idle_since: float | None = None
     is_idle = False
 
     idle_msg = f"  idle {idle_timeout}s → {idle_pct:.0f}%" if idle_timeout > 0 else ""
-    source_msg = f"  source: {gpu_source}" if gpu_source != "auto" else ""
-    _log("info", f"Daemon: GPU {gpu_id}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
-                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}{source_msg}")
+    gpu_desc = f"GPU {target_gpu.id} ({target_gpu.name})" if target_gpu else f"GPU {gpu_id}"
+    _log("info", f"Daemon: {gpu_desc}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
+                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}")
+    if len(all_gpus) > 1:
+        _log("info", f"  monitoring {len(all_gpus)} GPUs: "
+                     + ", ".join(f"{g.id} ({g.name})" for g in all_gpus))
     _log("info", "Ctrl+C to stop.")
+
+    if state is not None:
+        with state.lock:
+            state.gpu_names = {g.id: g.name for g in all_gpus}
+            state.gpu_id = target_gpu.id if target_gpu else gpu_id
 
     try:
         while True:
             try:
-                temp = read_gpu_temp_auto(gpu_id, gpu_source)
+                # Poll all GPUs each tick
+                gpu_temps: dict[str, float] = {}
+                for gpu in all_gpus:
+                    try:
+                        gpu_temps[gpu.id] = read_gpu_temp(gpu)
+                    except (RuntimeError, OSError) as e:
+                        _log("debug", f"GPU {gpu.id} read failed: {e}")
+
+                if target_gpu is None or target_gpu.id not in gpu_temps:
+                    _log("warn", "Target GPU not readable — retrying next tick")
+                    time.sleep(interval)
+                    continue
+                temp = gpu_temps[target_gpu.id]
 
                 if state is not None:
                     with state.lock:
@@ -445,6 +545,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                 if state is not None:
                     with state.lock:
                         state.gpu_temp = temp
+                        state.gpu_temps = gpu_temps
                         state.fan_pct = pct
                         state.fan_raw = last_raw_speed
                         state.last_update = time.monotonic()
@@ -465,6 +566,8 @@ class DaemonState:
     def __init__(self):
         self.lock = threading.Lock()
         self.gpu_temp: float = 0.0
+        self.gpu_temps: dict[str, float] = {}
+        self.gpu_names: dict[str, str] = {}
         self.fan_pct: float = 0.0
         self.fan_raw: int = 0
         self.last_update: float = 0.0
@@ -496,6 +599,8 @@ class _APIHandler(BaseHTTPRequestHandler):
             with self.state.lock:
                 self._json(200, {
                     "gpu_temp": self.state.gpu_temp,
+                    "gpu_temps": self.state.gpu_temps,
+                    "gpu_names": self.state.gpu_names,
                     "fan_pct": self.state.fan_pct,
                     "fan_raw": self.state.fan_raw,
                     "last_update": self.state.last_update,
@@ -643,11 +748,6 @@ def main():
         '--idle-pct', type=float, default=None,
         help="Fan speed %% during idle (default: same as --min-pct)"
     )
-    parser.add_argument(
-        '--gpu-source', choices=['auto', 'hwmon', 'nvidia-smi'], default='auto',
-        help="GPU temperature source: auto (hwmon first, nvidia-smi fallback), "
-             "hwmon (/sys/class/hwmon), or nvidia-smi (default: auto)"
-    )
 
     args = parser.parse_args()
 
@@ -700,8 +800,7 @@ def main():
             run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
                        args.min_pct, args.max_pct, args.interval, state,
                        idle_timeout=args.idle_timeout,
-                       idle_pct=args.idle_pct,
-                       gpu_source=args.gpu_source)
+                       idle_pct=args.idle_pct)
     finally:
         os.close(fd)
 

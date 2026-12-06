@@ -7,7 +7,7 @@ No Aquasuite required.
 
 ## What it does
 
-- **Daemon** — maps GPU temperature to fan speed via a linear curve, with an HTTP API
+- **Daemon** — enumerates all GPUs (hwmon + nvidia-smi), polls all temps, maps the selected GPU's temp to fan speed via a linear curve, with an HTTP API
 - **Idle mode** — drops fan to a configurable idle speed (default: min-pct) after a timeout of stable temperature
 - **Desktop UI** — live dual-axis graph, speed slider, tray icon, dark theme
 - **CLI** — one-shot speed changes, config reads, status monitoring
@@ -47,7 +47,7 @@ python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--gpu-id` | `0` | GPU index or PCI bus ID (e.g. `0000:83:00.0`) |
+| `--gpu-id` | `0` | Fan control target: GPU index or PCI bus ID (e.g. `0000:83:00.0`). All GPUs are polled; this selects which one drives the fan curve. |
 | `--min-temp` / `--max-temp` | `30` / `80` | Temp range mapped to fan range |
 | `--min-pct` / `--max-pct` | `25` / `100` | Fan % at min/max temp |
 | `--interval` | `5` | Poll interval (seconds) |
@@ -56,7 +56,6 @@ python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
 | `--manual-pct` | `50` | Fixed speed in manual mode |
 | `--idle-timeout` | `600` | Seconds of stable temp before fan drops to idle speed (0 = disable) |
 | `--idle-pct` | *(same as `--min-pct`)* | Fan % during idle mode |
-| `--gpu-source` | `auto` | GPU temp source: `auto` (hwmon → nvidia-smi), `hwmon`, or `nvidia-smi` |
 
 ## Desktop UI
 
@@ -82,7 +81,7 @@ Available when the daemon runs with `--api-port` (default 8765):
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
 | `GET` | `/api/health` | — | `{"ok": true}` |
-| `GET` | `/api/status` | — | `gpu_temp`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle` |
+| `GET` | `/api/status` | — | `gpu_temp`, `gpu_temps`, `gpu_names`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle` |
 | `POST` | `/api/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
 | `POST` | `/api/mode` | `{"mode": "auto"}` | Switch mode |
 
