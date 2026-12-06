@@ -30,7 +30,7 @@ from collections import deque
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QPainter, QColor
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QPainter, QColor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -298,6 +298,9 @@ class PowerAdjustUI(QMainWindow):
         self.graph.setLabel("left", "GPU Temp (°C)", color="#00d4aa")
         self.graph.setLabel("right", "Fan Speed (%)", color="#ff9f43")
         self.graph.showGrid(x=True, y=True, alpha=0.15)
+
+        # Use DateAxisItem for human-readable time on x-axis
+        self.graph.setAxisItems({"bottom": pg.DateAxisItem(orientation="bottom")})
         self.graph.getAxis("bottom").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
         self.graph.getAxis("left").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
         self.graph.getAxis("right").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
@@ -391,12 +394,15 @@ class PowerAdjustUI(QMainWindow):
         # Poll interval submenu
         poll_menu = settings_menu.addMenu("&Poll Interval")
         self._poll_interval_ms = self.settings.value("poll_interval_ms", POLL_INTERVAL_MS, type=int)
+        self._poll_group = QActionGroup(self)
+        self._poll_group.setExclusive(True)
         self._poll_actions = []
         for label, ms in [("1s", 1000), ("1.5s", 1500), ("2s", 2000), ("3s", 3000), ("5s", 5000)]:
             act = QAction(label, self)
             act.setCheckable(True)
             act.setChecked(ms == self._poll_interval_ms)
             act.triggered.connect(lambda _=False, m=ms: self._set_poll_interval(m))
+            self._poll_group.addAction(act)
             poll_menu.addAction(act)
             self._poll_actions.append(act)
 
@@ -405,12 +411,15 @@ class PowerAdjustUI(QMainWindow):
         self._graph_window = timedelta(
             seconds=self.settings.value("graph_window_s", GRAPH_WINDOW.total_seconds(), type=int)
         )
+        self._graph_group = QActionGroup(self)
+        self._graph_group.setExclusive(True)
         self._graph_actions = []
         for label, secs in [("2 min", 120), ("5 min", 300), ("10 min", 600), ("15 min", 900)]:
             act = QAction(label, self)
             act.setCheckable(True)
             act.setChecked(secs == int(self._graph_window.total_seconds()))
             act.triggered.connect(lambda _=False, s=secs: self._set_graph_window(s))
+            self._graph_group.addAction(act)
             graph_menu.addAction(act)
             self._graph_actions.append(act)
 
@@ -423,15 +432,11 @@ class PowerAdjustUI(QMainWindow):
     def _set_poll_interval(self, ms: int):
         self._poll_interval_ms = ms
         self.settings.setValue("poll_interval_ms", ms)
-        for act in self._poll_actions:
-            act.setChecked(act.text().strip() in (f"{ms//1000}s", f"{ms/1000:.1f}s"))
         self.poller.set_interval(ms)
 
     def _set_graph_window(self, secs: int):
         self._graph_window = timedelta(seconds=secs)
         self.settings.setValue("graph_window_s", secs)
-        for act in self._graph_actions:
-            act.setChecked(int(self._graph_window.total_seconds()) == secs)
 
     # ── Tray icon ───────────────────────────────────────────────────────────
     def _build_tray(self):
