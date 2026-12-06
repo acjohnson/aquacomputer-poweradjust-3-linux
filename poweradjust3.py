@@ -71,7 +71,7 @@ def _log(level: str, msg: str) -> None:
     """Print msg if level meets the configured threshold."""
     if _LOG_THRESHOLDS.get(level, 1) >= _LOG_THRESHOLD:
         ts = time.strftime("%H:%M:%S")
-        print(f"  [{ts}]  {msg}")
+        print(f"  [{ts}]  {msg}", flush=True)
 
 # Status report offsets (50-byte input report) — unverified, device rarely pushes
 ST_TEMP1_OFFSET = 0x01
