@@ -299,7 +299,7 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
                 if mode == "manual":
                     # Manual mode: exit idle if active
                     if is_idle:
-                        _log("info", f"IDLE EXIT (manual mode) — restoring fan to {min_pct:.0f}%")
+                        _log("info", f"IDLE EXIT (manual mode) — GPU {temp:.0f}°C — restoring fan to {min_pct:.0f}%")
                         write_speed(fd, min_pct, bypass_min=True)
                         last_raw_speed = _pct_to_raw(min_pct)
                         is_idle = False
@@ -355,8 +355,9 @@ def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
 
                             # Check if idle timeout has elapsed
                             if idle_since is not None and (time.monotonic() - idle_since) >= idle_timeout:
-                                _log("info", f"IDLE ENTER — GPU stable at {temp:.0f}°C for "
-                                             f"{idle_timeout}s — setting fan to 0%")
+                                current_pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
+                                _log("info", f"IDLE ENTER — GPU {temp:.0f}°C stable for "
+                                             f"{idle_timeout}s — fan {current_pct:.0f}% → 0%")
                                 write_speed(fd, 0.0, bypass_min=True)
                                 last_raw_speed = 0
                                 is_idle = True
