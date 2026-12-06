@@ -64,6 +64,9 @@ MIN_FAN_PCT = 47.0
 # Temperature rise (°C) above idle baseline required to exit idle mode
 IDLE_EXIT_THRESHOLD = 2.0
 
+# Snap to min_pct when computed value is within this many percentage points
+SNAP_THRESHOLD_PCT = 8.0
+
 # Log level: PA3_LOG_LEVEL env var — "debug", "info" (default), or "warn"
 LOG_LEVEL = os.environ.get("PA3_LOG_LEVEL", "info").lower()
 _LOG_THRESHOLDS = {"debug": 0, "info": 1, "warn": 2}
@@ -231,7 +234,10 @@ def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
     if max_temp == min_temp:
         return min_pct
     frac = (clamped - min_temp) / (max_temp - min_temp)
-    return min_pct + frac * (max_pct - min_pct)
+    pct = min_pct + frac * (max_pct - min_pct)
+    if pct - min_pct < SNAP_THRESHOLD_PCT:
+        return min_pct
+    return pct
 
 
 def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
