@@ -247,9 +247,9 @@ def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
         if last_raw is None:
             _log("info", f"fan set to {pct:.0f}% (raw {raw_speed})")
         elif raw_speed > last_raw:
-            _log("info", f"fan speed UP   {last_raw} → {raw_speed}  ({pct:.0f}%)")
+            _log("info", f"fan speed UP   {last_raw} → {raw_speed}  ({pct:.0f}%)  GPU {temp:.0f}°C")
         else:
-            _log("info", f"fan speed DOWN {last_raw} → {raw_speed}  ({pct:.0f}%)")
+            _log("info", f"fan speed DOWN {last_raw} → {raw_speed}  ({pct:.0f}%)  GPU {temp:.0f}°C")
         write_speed(fd, pct)
 
     return raw_speed
