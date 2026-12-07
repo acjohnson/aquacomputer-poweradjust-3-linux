@@ -32,9 +32,9 @@ status: ## Show daemon service status
 logs: ## Tail daemon logs
 	journalctl -u $(SVC_NAME) -f
 
-ui-deps: ## Create .venv and install UI dependencies (idempotent)
+ui-deps: ## Create .venv and install all dependencies (idempotent)
 	@test -x $(VENV_PY) || uv venv $(VENV)
-	uv pip install --python $(VENV_PY) PySide6 pyqtgraph
+	uv pip install --python $(VENV_PY) PySide6 pyqtgraph nvidia-ml-py
 
 ui: ui-deps ## Launch the desktop UI (PySide6 + PyQtGraph)
 	$(VENV_PY) poweradjust3-ui.py

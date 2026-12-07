@@ -1,14 +1,14 @@
 # Poweradjust 3 — Linux Fan Controller
 
 Multi-fan GPU cooling controller for Linux. Manages the Aquacomputer Poweradjust 3
-(USB HID) and built-in GPU fans (via nvidia-smi) as independent, first-class targets.
+(USB HID) and built-in GPU fans (via NVML / nvidia-ml-py) as independent, first-class targets.
 No Aquasuite required.
 
 ![PowerAdjust 3 UI](docs/screenshot.png)
 
 ## What it does
 
-- **Multi-fan daemon** — each fan target has its own GPU source, fan curve, idle policy, and output (HID or nvidia-smi). All fans run independently in a single process.
+- **Multi-fan daemon** — each fan target has its own GPU source, fan curve, idle policy, and output (HID or NVML). All fans run independently in a single process.
 - **Idle mode** — per-fan: drops to a configurable idle speed after sustained low GPU utilization (<5%) and cool temp (<45°C)
 - **Desktop UI** — live dual-axis graph, per-fan speed sliders, fan selector, tray icon, dark theme
 - **CLI** — one-shot speed changes, config reads, status monitoring
@@ -119,7 +119,7 @@ The daemon reads fan targets from a JSON file (`--config`). Each fan is fully in
 | `mode` | `"auto"` or `"manual"` (initial mode) |
 | `manual_pct` | Fixed speed in manual mode |
 
-> **Note:** `nvidia-smi` fan control requires root or NVIDIA persistence mode.
+> **Note:** NVML fan control requires root (the daemon service runs as root).
 
 ## Desktop UI
 
@@ -188,4 +188,4 @@ captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 
 - Status reads (`--status`) timeout when the device is idle (no periodic input reports)
 - Only the speed setpoint is writable; full config (curves, modes) not yet supported
-- `nvidia-smi` fan control requires root or NVIDIA persistence mode
+- NVML fan control requires root (the daemon service runs as root)
