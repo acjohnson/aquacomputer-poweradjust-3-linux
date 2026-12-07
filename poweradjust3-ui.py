@@ -31,7 +31,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize
+from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize, QLoggingCategory
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QPainter, QColor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -455,23 +455,36 @@ class PoweradjustUI(QMainWindow):
     def _build_tray(self):
         self.tray = QSystemTrayIcon(self._make_icon(), self)
         self.tray.setToolTip("Poweradjust 3")
-
-        tray_menu = QMenu()
-        self._tray_status = QAction("Poweradjust 3", self)
-        self._tray_status.setEnabled(False)
-        tray_menu.addAction(self._tray_status)
-        tray_menu.addSeparator()
-        show_action = QAction("Show", self)
-        show_action.triggered.connect(self.show)
-        tray_menu.addAction(show_action)
-        tray_menu.addSeparator()
-        quit_action = QAction("Quit", self)
-        quit_action.triggered.connect(self._force_quit)
-        tray_menu.addAction(quit_action)
-
-        self.tray.setContextMenu(tray_menu)
+        self._tray_fan_actions: list[QAction] = []
+        self._tray_menu = QMenu()
+        self._rebuild_tray_menu()
+        self.tray.setContextMenu(self._tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _rebuild_tray_menu(self):
+        self._tray_menu.clear()
+        self._tray_fan_actions = []
+        if self._fan_ids:
+            for fid in self._fan_ids:
+                name = self._fan_names.get(fid, fid)
+                action = QAction(name, self)
+                action.setEnabled(False)
+                self._tray_menu.addAction(action)
+                self._tray_fan_actions.append(action)
+        else:
+            action = QAction("Poweradjust 3", self)
+            action.setEnabled(False)
+            self._tray_menu.addAction(action)
+            self._tray_fan_actions.append(action)
+        self._tray_menu.addSeparator()
+        show_action = QAction("Show", self)
+        show_action.triggered.connect(self.show)
+        self._tray_menu.addAction(show_action)
+        self._tray_menu.addSeparator()
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(self._force_quit)
+        self._tray_menu.addAction(quit_action)
 
     def _on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -573,18 +586,21 @@ class PoweradjustUI(QMainWindow):
             f"Connected — {fan_count} fan{'s' if fan_count != 1 else ''}{idle_str}"
         )
 
-        # Update tray tooltip and status line
+        # Update tray tooltip and per-fan status lines
         if self.tray:
             tooltip_parts = []
-            for fid, fan_data in fans.items():
+            for i, fid in enumerate(self._fan_ids):
+                fan_data = fans.get(fid, {})
                 state = fan_data.get("state", {})
                 name = self._fan_names.get(fid, fid)
                 temp = state.get("gpu_temp")
                 pct = state.get("fan_pct")
-                tooltip_parts.append(f"{name}: {temp:.0f}°C / {pct:.0f}%")
+                line = f"{name}: {temp:.0f}°C / {pct:.0f}%"
+                tooltip_parts.append(line)
+                if i < len(self._tray_fan_actions):
+                    self._tray_fan_actions[i].setText(line)
             status_text = " | ".join(tooltip_parts) if tooltip_parts else "Poweradjust 3"
             self.tray.setToolTip(status_text)
-            self._tray_status.setText(status_text)
 
     def _on_poll_error(self, msg: str):
         self._daemon_connected = False
@@ -677,6 +693,8 @@ class PoweradjustUI(QMainWindow):
             speed_label = legend.getLabel("Speed")
             if speed_label:
                 speed_label.setColor("#ffd43b")
+
+        self._rebuild_tray_menu()
 
         # Select first fan by default
         if self._fan_ids:
@@ -826,6 +844,8 @@ def main():
     parser = argparse.ArgumentParser(description="Poweradjust 3 UI")
     parser.add_argument("--tray", action="store_true", help="Start minimized to system tray")
     args = parser.parse_args()
+
+    QLoggingCategory.setFilterRules("qt.qpa.services=false")
 
     app = QApplication(sys.argv)
     app.setApplicationName("Poweradjust3")
