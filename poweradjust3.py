@@ -2,20 +2,17 @@
 """
 Aquacomputer Poweradjust 3 — Linux fan speed controller.
 
-Protocol reverse-engineered from USBPcap captures of Aquasuite (Windows).
+Supports multiple fan targets:
+  - Poweradjust 3 via USB HID
+  - GPU fans via nvidia-smi
 
-Write protocol (via os.write on /dev/hidrawN):
-  1. ReportID 4, 46 bytes: [0x04, 0x01, speed(0-255), 0x00 × 43]
-  2. ReportID 1, 6 bytes:  [0x01, 0x02, 0x00, 0x00, 0x00, 0x00]  (commit)
-
-Read protocol (via HIDIOCGFEATURE ioctl):
-  ReportID 3, 50 bytes: full config state
+Each fan target is independently configured with its own temperature curve,
+idle timeout, and output device.
 
 Usage:
     python3 poweradjust3.py --set-speed 75
     python3 poweradjust3.py --status
-    python3 poweradjust3.py --read-config
-    python3 poweradjust3.py --set-speed 50 --read-config
+    python3 poweradjust3.py --daemon --config fans.json
     python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80
 """
 
@@ -29,7 +26,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -52,39 +49,27 @@ def hidioctl_feature_read(fd: int, report_id: int, length: int) -> bytes:
 
 # ─── Report constants ────────────────────────────────────────────────────────
 REPORT_ID_STATUS = 0x01
-REPORT_ID_CONFIG_READ = 0x03   # 50 bytes, read via ioctl
-REPORT_ID_CONFIG_WRITE = 0x04  # 46 bytes, write via os.write
+REPORT_ID_CONFIG_READ = 0x03
+REPORT_ID_CONFIG_WRITE = 0x04
 CONFIG_READ_LENGTH = 50
 CONFIG_WRITE_LENGTH = 46
-
-# Config report offset for current fan speed (raw 0-255)
 CONFIG_SPEED_OFFSET = 13
-
-# Below this percentage the fan physically stops spinning
 MIN_FAN_PCT = 47.0
-
-# GPU utilization (%) below which the GPU is considered inactive
 IDLE_UTIL_THRESHOLD = 5
-
-# Temperature (°C) above which idle mode is never entered (safety floor)
 IDLE_TEMP_FLOOR = 45.0
-
-# Snap to min_pct when computed value is within this many percentage points
 SNAP_THRESHOLD_PCT = 8.0
 
-# Log level: PA3_LOG_LEVEL env var — "debug", "info" (default), or "warn"
 LOG_LEVEL = os.environ.get("PA3_LOG_LEVEL", "info").lower()
 _LOG_THRESHOLDS = {"debug": 0, "info": 1, "warn": 2}
 _LOG_THRESHOLD = _LOG_THRESHOLDS.get(LOG_LEVEL, 1)
 
 
 def _log(level: str, msg: str) -> None:
-    """Print msg if level meets the configured threshold."""
     if _LOG_THRESHOLDS.get(level, 1) >= _LOG_THRESHOLD:
         ts = time.strftime("%H:%M:%S")
         print(f"  [{ts}]  {msg}", flush=True)
 
-# Status report offsets (50-byte input report) — unverified, device rarely pushes
+# Status report offsets
 ST_TEMP1_OFFSET = 0x01
 ST_TEMP2_OFFSET = 0x03
 ST_FLOW_OFFSET = 0x09
@@ -93,10 +78,8 @@ ST_FAN_VOLTAGE_OFFSET = 0x07
 ST_FAN_CURRENT_OFFSET = 0x05
 ST_FIRMWARE_OFFSET = 0x21
 
-
 # ─── Device operations ───────────────────────────────────────────────────────
 def open_device(path: str) -> int:
-    """Open the HID device and return an int file descriptor."""
     try:
         fd = os.open(path, os.O_RDWR)
     except PermissionError:
@@ -111,253 +94,311 @@ def open_device(path: str) -> int:
 
 
 def read_config(fd: int) -> bytearray:
-    """Read the current 50-byte config report (ID 0x03) via ioctl."""
     raw = hidioctl_feature_read(fd, REPORT_ID_CONFIG_READ, CONFIG_READ_LENGTH)
     return bytearray(raw)
 
 
 def read_speed(fd: int) -> int:
-    """Read the current fan speed (raw 0-255) from the config report."""
     config = read_config(fd)
     return config[CONFIG_SPEED_OFFSET]
 
 
 def _pct_to_raw(percent: float) -> int:
-    """Convert a 0-100 percentage to a 0-255 raw speed byte (clamped)."""
     raw = int(round(percent / 100.0 * 255))
     return max(0, min(255, raw))
 
 
 def write_speed(fd: int, percent: float, bypass_min: bool = False) -> None:
-    """
-    Set fan speed by writing a ReportID 4 payload (46 bytes) followed by
-    a ReportID 1 commit (6 bytes). Speed is 0-255 (255 = 100%).
-    Clamps to MIN_FAN_PCT (47%) — below this the fan stops spinning.
-
-    If bypass_min is True, the MIN_FAN_PCT clamp is skipped (used for
-    idle mode where the fan is intentionally stopped).
-    """
     if not 0 <= percent <= 100:
         raise ValueError(f"Speed must be 0-100, got {percent}")
-
     if percent < MIN_FAN_PCT and not bypass_min:
-        _log("warn", f"Warning: {percent:.0f}% is below the {MIN_FAN_PCT:.0f}% minimum — "
-                     f"clamping (fan stops below this).")
+        _log("warn", f"Warning: {percent:.0f}% is below the physical minimum ({MIN_FAN_PCT:.0f}%). "
+                     f"Clamping to {MIN_FAN_PCT:.0f}%.")
         percent = MIN_FAN_PCT
-
-    raw_speed = _pct_to_raw(percent)
-
-    # Build 46-byte ReportID 4 payload: [0x04, 0x01, speed, zeros...]
-    report = bytearray(CONFIG_WRITE_LENGTH)
-    report[0] = REPORT_ID_CONFIG_WRITE  # 0x04
-    report[1] = 0x01                     # flag (observed in all captures)
-    report[2] = raw_speed                # speed 0-255
-
-    os.write(fd, bytes(report))
-
-    # Commit: ReportID 1, 6 bytes
-    commit = bytes([0x01, 0x02, 0x00, 0x00, 0x00, 0x00])
-    os.write(fd, commit)
+    raw = _pct_to_raw(percent)
+    payload = bytearray(CONFIG_WRITE_LENGTH)
+    payload[0] = REPORT_ID_CONFIG_WRITE
+    payload[1] = 0x01
+    payload[2] = raw
+    os.write(fd, bytes(payload))
+    os.write(fd, bytes([REPORT_ID_STATUS, 0x02, 0, 0, 0, 0]))
 
 
 def read_status(fd: int, timeout: float = 1.0) -> bytes:
-    """
-    Read the status report (ID 0x01) from the interrupt endpoint.
-    The device rarely pushes reports when idle — this will timeout quickly.
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"No status report received within {timeout}s")
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
-            continue
-        data = os.read(fd, 512)
-        if len(data) >= 50 and data[0] == REPORT_ID_STATUS:
-            return data[:50]
-        # Got a different report or short read — keep waiting
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if not ready:
+        raise TimeoutError("No status report received")
+    return os.read(fd, 64)
 
 
 def show_status(fd: int) -> None:
-    """Read and display the status report."""
-    # Always show configured speed (from config report, reliable)
-    try:
-        raw_speed = read_speed(fd)
-        pct = raw_speed / 255.0 * 100.0
-        print(f"  Fan speed:      {raw_speed} ({pct:.0f}%)")
-    except OSError:
-        print("  Fan speed:      (unreadable)")
-
-    try:
-        st = read_status(fd)
-    except TimeoutError:
-        print("  (No live status — device not pushing input reports)")
-        return
-
-    temp1 = struct.unpack_from('<H', st, ST_TEMP1_OFFSET)[0] / 10.0
-    temp2 = struct.unpack_from('<H', st, ST_TEMP2_OFFSET)[0] / 10.0
-    flow = struct.unpack_from('<H', st, ST_FLOW_OFFSET)[0]
-    rpm = struct.unpack_from('<H', st, ST_FAN_RPM_OFFSET)[0]
-    voltage = struct.unpack_from('<H', st, ST_FAN_VOLTAGE_OFFSET)[0] / 10.0
-    current = struct.unpack_from('<H', st, ST_FAN_CURRENT_OFFSET)[0] / 10.0
-    firmware = struct.unpack_from('<H', st, ST_FIRMWARE_OFFSET)[0]
-
-    print(f"  Temperature 1:  {temp1:.1f} °C")
-    print(f"  Temperature 2:  {temp2:.1f} °C")
-    print(f"  Flow rate:      {flow} L/h")
-    print(f"  Fan RPM:        {rpm}")
-    print(f"  Fan voltage:    {voltage:.1f} V")
-    print(f"  Fan current:    {current:.1f} mA")
-    print(f"  Firmware:       {firmware}")
+    status = read_status(fd)
+    temp1 = struct.unpack_from("<H", status, ST_TEMP1_OFFSET)[0] / 10.0
+    temp2 = struct.unpack_from("<H", status, ST_TEMP2_OFFSET)[0] / 10.0
+    flow = struct.unpack_from("<H", status, ST_FLOW_OFFSET)[0]
+    fan_rpm = struct.unpack_from("<H", status, ST_FAN_RPM_OFFSET)[0]
+    fan_v = struct.unpack_from("<H", status, ST_FAN_VOLTAGE_OFFSET)[0] / 100.0
+    fan_a = struct.unpack_from("<H", status, ST_FAN_CURRENT_OFFSET)[0] / 1000.0
+    fw = struct.unpack_from("<H", status, ST_FIRMWARE_OFFSET)[0]
+    print(f"  Temp 1:      {temp1:.1f} °C")
+    print(f"  Temp 2:      {temp2:.1f} °C")
+    print(f"  Flow:        {flow} L/h")
+    print(f"  Fan RPM:     {fan_rpm}")
+    print(f"  Fan Voltage: {fan_v:.2f} V")
+    print(f"  Fan Current: {fan_a:.3f} A")
+    print(f"  Firmware:    {fw}")
 
 
 def show_config(fd: int) -> None:
-    """Dump the current config report (read via ioctl)."""
     config = read_config(fd)
-    print(f"  Raw:   {config.hex()}")
+    speed = config[CONFIG_SPEED_OFFSET]
+    pct = speed / 255.0 * 100.0
+    print(f"  Speed:       {speed} (raw) = {pct:.1f}%")
+    print(f"  Full config: {config.hex()}")
 
 
-# ─── Daemon: GPU-temp-driven fan control ─────────────────────────────────────
+# ─── GPU enumeration ─────────────────────────────────────────────────────────
 _GPU_HWMON_DRIVERS = ("nvidia", "amdgpu", "i915")
 
 
 @dataclass
 class GpuInfo:
-    """A discovered GPU with its available temperature sources."""
-    id: str              # PCI bus ID, e.g. "0000:83:00.0"
-    name: str            # e.g. "Tesla P40"
-    sources: list[str]   # available sources: "nvidia-smi", "hwmon"
+    id: str
+    name: str
+    sources: list[str]
 
 
 def _enumerate_nvidia_smi() -> list[GpuInfo]:
-    """Discover GPUs via nvidia-smi."""
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,pci.bus_id",
-             "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=5,
-        )
+            ["nvidia-smi",
+             "--query-gpu=index,pci.bus_id,name",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
         if result.returncode != 0:
             return []
-    except (OSError, subprocess.TimeoutExpired):
+        gpus = []
+        for line in result.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3:
+                gpus.append(GpuInfo(id=parts[1], name=parts[2], sources=["nvidia-smi"]))
+        return gpus
+    except (subprocess.TimeoutExpired, OSError):
         return []
-    gpus = []
-    for line in result.stdout.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3:
-            gpus.append(GpuInfo(id=parts[2], name=parts[1], sources=["nvidia-smi"]))
-    return gpus
 
 
 def _enumerate_hwmon() -> list[GpuInfo]:
-    """Discover GPUs via /sys/class/hwmon."""
-    hwmon_base = Path("/sys/class/hwmon")
-    if not hwmon_base.is_dir():
-        return []
     gpus = []
+    hwmon_base = Path("/sys/class/hwmon")
+    if not hwmon_base.exists():
+        return gpus
     for hwmon in sorted(hwmon_base.glob("hwmon*")):
-        try:
-            name = (hwmon / "name").read_text().strip()
-        except OSError:
-            continue
-        if name not in _GPU_HWMON_DRIVERS:
-            continue
-        device = hwmon / "device"
-        if not device.exists():
+        driver_file = hwmon / "name"
+        if not driver_file.exists():
             continue
         try:
-            pci_path = device.resolve().as_posix()
+            driver = driver_file.read_text().strip()
         except OSError:
             continue
-        pci_id = pci_path.rstrip("/").split("/")[-1]
-        gpus.append(GpuInfo(id=pci_id, name=name, sources=["hwmon"]))
+        if driver not in _GPU_HWMON_DRIVERS:
+            continue
+        temp_files = sorted(hwmon.glob("temp*_input"))
+        if not temp_files:
+            continue
+        pci_file = hwmon.parent / "device" / "uevent"
+        pci_id = ""
+        if pci_file.exists():
+            try:
+                for line in pci_file.read_text().splitlines():
+                    if line.startswith("PCI_BUS_ID="):
+                        pci_id = line.split("=", 1)[1].strip()
+                        break
+            except OSError:
+                pass
+        if not pci_id:
+            continue
+        gpus.append(GpuInfo(id=pci_id, name=driver.capitalize(), sources=["hwmon"]))
     return gpus
 
 
 def enumerate_gpus() -> list[GpuInfo]:
-    """Discover all GPUs from all available sources, merging duplicates."""
     seen: dict[str, GpuInfo] = {}
-    for gpu in _enumerate_nvidia_smi() + _enumerate_hwmon():
+    for gpu in _enumerate_nvidia_smi():
+        seen[gpu.id] = gpu
+    for gpu in _enumerate_hwmon():
         if gpu.id in seen:
             if "hwmon" not in seen[gpu.id].sources:
                 seen[gpu.id].sources.append("hwmon")
-            if seen[gpu.id].name in _GPU_HWMON_DRIVERS and gpu.name not in _GPU_HWMON_DRIVERS:
-                seen[gpu.id].name = gpu.name
         else:
-            seen[gpu.id] = GpuInfo(id=gpu.id, name=gpu.name, sources=list(gpu.sources))
+            seen[gpu.id] = gpu
     return list(seen.values())
 
 
 def read_gpu_temp_hwmon(gpu_id: str) -> float:
-    """Read GPU temperature from /sys/class/hwmon. gpu_id should be a PCI bus ID."""
     hwmon_base = Path("/sys/class/hwmon")
-    if not hwmon_base.is_dir():
-        raise RuntimeError("hwmon not available")
     for hwmon in sorted(hwmon_base.glob("hwmon*")):
-        try:
-            name = (hwmon / "name").read_text().strip()
-        except OSError:
-            continue
-        if name not in _GPU_HWMON_DRIVERS:
-            continue
-        device = hwmon / "device"
-        if not device.exists():
+        pci_file = hwmon.parent / "device" / "uevent"
+        if not pci_file.exists():
             continue
         try:
-            pci_path = device.resolve().as_posix()
+            for line in pci_file.read_text().splitlines():
+                if line.startswith("PCI_BUS_ID="):
+                    if line.split("=", 1)[1].strip() == gpu_id:
+                        temp_file = hwmon / "temp1_input"
+                        if temp_file.exists():
+                            return int(temp_file.read_text().strip()) / 1000.0
         except OSError:
             continue
-        if gpu_id in pci_path:
-            try:
-                raw = int((hwmon / "temp1_input").read_text().strip())
-                return raw / 1000.0
-            except (OSError, ValueError) as e:
-                raise RuntimeError(f"hwmon read failed for {gpu_id}: {e}")
-    raise RuntimeError(f"No hwmon GPU device found matching PCI ID {gpu_id}")
+    raise RuntimeError(f"hwmon not found for GPU {gpu_id}")
 
 
 def read_gpu_temp_nvidia_smi(gpu_id: str) -> float:
-    """Read GPU temperature via nvidia-smi. Returns temperature in °C."""
-    cmd = [
-        "nvidia-smi", f"--id={gpu_id}",
-        "--query-gpu=temperature.gpu",
-        "--format=csv,noheader,nounits",
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    result = subprocess.run(
+        ["nvidia-smi", f"--id={gpu_id}",
+         "--query-gpu=temperature.gpu",
+         "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, timeout=5)
     if result.returncode != 0:
         raise RuntimeError(f"nvidia-smi failed: {result.stderr.strip()}")
     return float(result.stdout.strip())
 
 
 def read_gpu_utilization(gpu_id: str) -> float | None:
-    """Read GPU utilization (%) via nvidia-smi. Returns None on failure."""
     try:
-        cmd = [
-            "nvidia-smi", f"--id={gpu_id}",
-            "--query-gpu=utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(
+            ["nvidia-smi", f"--id={gpu_id}",
+             "--query-gpu=utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
         if result.returncode != 0:
             return None
-        return float(result.stdout.strip())
+        val = result.stdout.strip()
+        if val == "[N/A]":
+            return None
+        return float(val)
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return None
 
 
 def read_gpu_temp(gpu: GpuInfo) -> float:
-    """Read GPU temperature, trying each available source (hwmon first, then nvidia-smi)."""
-    errors = []
-    for source in gpu.sources:
+    if "hwmon" in gpu.sources:
         try:
-            if source == "hwmon":
-                return read_gpu_temp_hwmon(gpu.id)
-            elif source == "nvidia-smi":
-                return read_gpu_temp_nvidia_smi(gpu.id)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
-            errors.append(f"{source}: {e}")
-    raise RuntimeError(f"All sources failed for {gpu.id}: {'; '.join(errors)}")
+            return read_gpu_temp_hwmon(gpu.id)
+        except RuntimeError:
+            pass
+    if "nvidia-smi" in gpu.sources:
+        return read_gpu_temp_nvidia_smi(gpu.id)
+    raise RuntimeError(f"No temperature source for GPU {gpu.id}")
+
+
+# ─── GPU fan control (nvidia-smi) ────────────────────────────────────────────
+def write_gpu_fan(gpu_id: str, pct: float) -> None:
+    """Set GPU fan speed via nvidia-smi. Requires root or persistence mode."""
+    cmd = ["nvidia-smi", f"--id={gpu_id}", f"--gpu-fan={int(pct)}"]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(f"nvidia-smi fan write failed: {result.stderr.strip()}")
+
+
+def read_gpu_fan(gpu_id: str) -> float | None:
+    """Read current GPU fan speed via nvidia-smi. Returns None on failure."""
+    try:
+        cmd = ["nvidia-smi", f"--id={gpu_id}",
+               "--query-gpu=fan.speed",
+               "--format=csv,noheader,nounits"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            return None
+        val = result.stdout.strip()
+        if val == "[N/A]":
+            return None
+        return float(val)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
+# ─── Fan target and state ────────────────────────────────────────────────────
+@dataclass
+class FanTarget:
+    """A single fan control target with its own temperature curve and output."""
+    id: str
+    name: str
+    source_gpu_id: str
+    output_type: str  # "hid" or "nvidia-smi"
+    min_temp: float = 30.0
+    max_temp: float = 80.0
+    min_pct: float = 25.0
+    max_pct: float = 100.0
+    idle_timeout: int = 600
+    idle_pct: float | None = None
+    mode: str = "auto"
+    manual_pct: float = 50.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FanTarget":
+        return cls(
+            id=d["id"],
+            name=d.get("name", d["id"]),
+            source_gpu_id=d["source_gpu_id"],
+            output_type=d.get("output_type", "hid"),
+            min_temp=d.get("min_temp", 30.0),
+            max_temp=d.get("max_temp", 80.0),
+            min_pct=d.get("min_pct", 25.0),
+            max_pct=d.get("max_pct", 100.0),
+            idle_timeout=d.get("idle_timeout", 600),
+            idle_pct=d.get("idle_pct"),
+            mode=d.get("mode", "auto"),
+            manual_pct=d.get("manual_pct", 50.0),
+        )
+
+
+@dataclass
+class FanState:
+    """Runtime state for a single fan target."""
+    gpu_temp: float = 0.0
+    fan_pct: float = 0.0
+    mode: str = "auto"
+    manual_pct: float = 50.0
+    is_idle: bool = False
+    idle_since: float | None = None
+    last_raw: int | None = None
+    gpu_utilization: float | None = None
+
+
+# ─── Config file ─────────────────────────────────────────────────────────────
+def load_config(path: str) -> list[FanTarget]:
+    """Load fan targets from a JSON config file."""
+    with open(path) as f:
+        data = json.load(f)
+    fans = data.get("fans", [])
+    return [FanTarget.from_dict(f) for f in fans]
+
+
+def save_config(path: str, targets: list[FanTarget]) -> None:
+    """Save fan targets to a JSON config file."""
+    data = {"fans": [t.to_dict() for t in targets]}
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+# ─── Fan output dispatch ─────────────────────────────────────────────────────
+def _write_fan(target: FanTarget, pct: float, fd: int | None = None,
+               bypass_min: bool = False) -> int:
+    """Write fan speed to the appropriate output. Returns the raw value."""
+    if target.output_type == "hid":
+        if fd is None:
+            raise RuntimeError("HID device not available")
+        write_speed(fd, pct, bypass_min=bypass_min)
+        return _pct_to_raw(pct)
+    elif target.output_type == "nvidia-smi":
+        write_gpu_fan(target.source_gpu_id, pct)
+        return int(pct)
+    else:
+        raise ValueError(f"Unknown output_type: {target.output_type}")
 
 
 def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
@@ -373,257 +414,155 @@ def _map_temp_to_pct(temp: float, min_temp: float, max_temp: float,
     return pct
 
 
-def _daemon_tick(fd: int, temp: float, min_temp: float, max_temp: float,
-                 min_pct: float, max_pct: float, last_raw: int | None) -> int:
-    """
-    Compute the target speed for the current temperature and write to the
-    device if the raw byte changed. Returns the new raw speed value.
-    """
-    pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-    raw_speed = _pct_to_raw(pct)
-
-    if raw_speed != last_raw:
+def _fan_tick(target: FanTarget, temp: float, last_raw: int | None,
+              fd: int | None = None) -> int:
+    """Compute target speed and write if changed. Returns new raw value."""
+    pct = _map_temp_to_pct(temp, target.min_temp, target.max_temp,
+                           target.min_pct, target.max_pct)
+    raw = _write_fan(target, pct, fd)
+    if raw != last_raw:
         if last_raw is None:
-            _log("info", f"fan set to {pct:.0f}% (raw {raw_speed})")
-        elif raw_speed > last_raw:
-            _log("info", f"fan speed UP   {last_raw} → {raw_speed}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+            _log("info", f"[{target.id}] fan set to {pct:.0f}% (raw {raw})")
+        elif raw > last_raw:
+            _log("info", f"[{target.id}] fan speed UP   {last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
         else:
-            _log("info", f"fan speed DOWN {last_raw} → {raw_speed}  ({pct:.0f}%)  GPU {temp:.0f}°C")
-        write_speed(fd, pct)
-
-    return raw_speed
+            _log("info", f"[{target.id}] fan speed DOWN {last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+    return raw
 
 
-def run_daemon(fd: int, gpu_id: str, min_temp: float, max_temp: float,
-               min_pct: float, max_pct: float, interval: int,
-               state: "DaemonState | None" = None,
-               idle_timeout: int = 0,
-               idle_pct: float | None = None) -> None:
-    """
-    Poll all GPU temperatures and map the selected GPU's temp linearly to fan speed.
-    Only writes to the device when the quantized 0-255 speed byte changes.
+# ─── Daemon state ────────────────────────────────────────────────────────────
+class DaemonState:
+    """Thread-safe per-fan state for the daemon."""
 
-    If idle_timeout > 0, the fan is set to idle_pct after GPU utilization stays
-    below IDLE_UTIL_THRESHOLD% AND temperature stays below IDLE_TEMP_FLOOR for
-    idle_timeout consecutive seconds. Idle exits immediately when utilization
-    rises above the threshold or temperature exceeds the floor.
-    """
-    if idle_pct is None:
-        idle_pct = min_pct
-    if min_temp >= max_temp:
-        raise ValueError("--min-temp must be less than --max-temp")
-    if min_pct > max_pct:
-        raise ValueError("--min-pct must be less than or equal to --max-pct")
+    def __init__(self, targets: list[FanTarget]):
+        self._lock = threading.Lock()
+        self.targets = {t.id: t for t in targets}
+        self.states: dict[str, FanState] = {t.id: FanState(mode=t.mode, manual_pct=t.manual_pct) for t in targets}
+        self.gpus: dict[str, GpuInfo] = {}
+        self.fd: int | None = None
+        self.running = False
 
-    # Enumerate all GPUs at startup
-    all_gpus = enumerate_gpus()
-    if not all_gpus:
-        _log("warn", "No GPUs detected — daemon will retry each tick")
+    def get_state(self, fan_id: str) -> FanState | None:
+        with self._lock:
+            return self.states.get(fan_id)
 
-    # Find the fan-control target GPU
-    target_gpu = None
-    for gpu in all_gpus:
-        if gpu.id == gpu_id or gpu.id.endswith(gpu_id):
-            target_gpu = gpu
-            break
-    if target_gpu is None:
-        # Try matching by nvidia-smi index (e.g. "0" matches first GPU)
-        if gpu_id.isdigit() and int(gpu_id) < len(all_gpus):
-            target_gpu = all_gpus[int(gpu_id)]
-    if target_gpu is None and all_gpus:
-        _log("warn", f"GPU {gpu_id} not found in enumerated GPUs: "
-                     f"{[g.id for g in all_gpus]} — using first GPU")
-        target_gpu = all_gpus[0]
+    def set_state(self, fan_id: str, state: FanState) -> None:
+        with self._lock:
+            self.states[fan_id] = state
 
-    last_raw_speed = None
-    idle_since: float | None = None  # monotonic time when idle conditions first became true
-    is_idle = False
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "fans": {
+                    fid: {
+                        "target": self.targets[fid].to_dict(),
+                        "state": asdict(self.states[fid]),
+                    }
+                    for fid in self.targets
+                },
+                "gpus": {gid: asdict(g) for gid, g in self.gpus.items()},
+            }
 
-    idle_msg = f"  idle {idle_timeout}s → {idle_pct:.0f}%" if idle_timeout > 0 else ""
-    gpu_desc = f"GPU {target_gpu.id} ({target_gpu.name})" if target_gpu else f"GPU {gpu_id}"
-    _log("info", f"Daemon: {gpu_desc}  temp {min_temp:.0f}–{max_temp:.0f}°C → "
-                 f"fan {min_pct:.0f}–{max_pct:.0f}%  (poll every {interval}s){idle_msg}")
-    if len(all_gpus) > 1:
-        _log("info", f"  monitoring {len(all_gpus)} GPUs: "
-                     + ", ".join(f"{g.id} ({g.name})" for g in all_gpus))
-    _log("info", "Ctrl+C to stop.")
 
-    if state is not None:
-        with state.lock:
-            state.gpu_names = {g.id: g.name for g in all_gpus}
-            state.gpu_id = target_gpu.id if target_gpu else gpu_id
-            state.all_gpu_ids = [g.id for g in all_gpus]
+# ─── Daemon loop ─────────────────────────────────────────────────────────────
+def run_daemon(targets: list[FanTarget], poll_interval: float = 2.0) -> None:
+    """Main daemon loop: poll temps, compute fan speeds, write outputs."""
+    state = DaemonState(targets)
+    gpus = enumerate_gpus()
+    state.gpus = {g.id: g for g in gpus}
+
+    # Open HID device if any target uses it
+    hid_targets = [t for t in targets if t.output_type == "hid"]
+    if hid_targets:
+        state.fd = open_device("/dev/hidraw0")
+        _log("info", f"HID device opened for {len(hid_targets)} target(s)")
+
+    state.running = True
+    _log("info", f"Daemon started with {len(targets)} fan target(s), polling every {poll_interval}s")
+    for t in targets:
+        _log("info", f"  [{t.id}] {t.name}: GPU={t.source_gpu_id} output={t.output_type} "
+                     f"curve={t.min_temp:.0f}-{t.max_temp:.0f}°C → {t.min_pct:.0f}-{t.max_pct:.0f}%")
 
     try:
-        while True:
-            try:
-                # Poll all GPUs each tick
-                gpu_temps: dict[str, float] = {}
-                for gpu in all_gpus:
-                    try:
-                        gpu_temps[gpu.id] = read_gpu_temp(gpu)
-                    except (RuntimeError, OSError) as e:
-                        _log("debug", f"GPU {gpu.id} read failed: {e}")
-
-                # Read shared state (allows runtime GPU target switching)
-                if state is not None:
-                    with state.lock:
-                        current_gpu_id = state.gpu_id
-                        mode = state.mode
-                        manual_pct = state.manual_pct
-                else:
-                    current_gpu_id = gpu_id
-                    mode = "auto"
-                    manual_pct = 50.0
-
-                # Resolve target GPU from current_gpu_id each tick
-                tick_target = None
-                for gpu in all_gpus:
-                    if gpu.id == current_gpu_id or gpu.id.endswith(current_gpu_id):
-                        tick_target = gpu
-                        break
-                if tick_target is None and current_gpu_id.isdigit():
-                    idx = int(current_gpu_id)
-                    if idx < len(all_gpus):
-                        tick_target = all_gpus[idx]
-
-                if tick_target is None or tick_target.id not in gpu_temps:
-                    _log("warn", f"Target GPU {current_gpu_id} not readable — retrying next tick")
-                    time.sleep(interval)
-                    continue
-                temp = gpu_temps[tick_target.id]
-
-                # Read GPU utilization for idle detection
-                util = read_gpu_utilization(tick_target.id)
-
-                if mode == "manual":
-                    # Manual mode: exit idle if active
-                    if is_idle:
-                        _log("info", f"IDLE EXIT (manual mode) — GPU {temp:.0f}°C — restoring fan to {min_pct:.0f}%")
-                        write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
-                        last_raw_speed = _pct_to_raw(min_pct)
-                        is_idle = False
-                        idle_since = None
-                        if state is not None:
-                            with state.lock:
-                                state.is_idle = False
-
-                    pct = manual_pct
-                    raw_speed = _pct_to_raw(pct)
-                    if raw_speed != last_raw_speed:
-                        if last_raw_speed is None:
-                            _log("info", f"fan set to {pct:.0f}% (manual, raw {raw_speed})")
-                        else:
-                            _log("info", f"fan speed (manual) {last_raw_speed} → {raw_speed}  ({pct:.0f}%)")
-                        write_speed(fd, pct)
-                        last_raw_speed = raw_speed
-                    _log("debug", f"GPU {temp:.0f}°C | manual fan {pct:.0f}% (raw {raw_speed})")
-                else:
-                    # Auto mode: handle idle logic
-                    if idle_timeout > 0:
-                        if is_idle:
-                            # Exit idle if GPU is active or hot
-                            if (util is not None and util >= IDLE_UTIL_THRESHOLD) or temp >= IDLE_TEMP_FLOOR:
-                                reason = f"util {util:.0f}%" if (util is not None and util >= IDLE_UTIL_THRESHOLD) else f"temp {temp:.0f}°C"
-                                _log("info", f"IDLE EXIT — {reason} — restoring fan to {min_pct:.0f}%")
-                                write_speed(fd, min_pct, bypass_min=(min_pct < MIN_FAN_PCT))
-                                last_raw_speed = _pct_to_raw(min_pct)
-                                is_idle = False
-                                idle_since = None
-                                if state is not None:
-                                    with state.lock:
-                                        state.is_idle = False
-                                pct = min_pct
-                                _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
-                            else:
-                                # Still idle — fan stays at idle_pct
-                                pct = idle_pct
-                                last_raw_speed = _pct_to_raw(idle_pct)
-                                _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
-                        else:
-                            # Not idle — check if GPU is idle (low util + cool)
-                            if util is not None and util < IDLE_UTIL_THRESHOLD and temp < IDLE_TEMP_FLOOR:
-                                if idle_since is None:
-                                    idle_since = time.monotonic()
-                                elif (time.monotonic() - idle_since) >= idle_timeout:
-                                    current_pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                                    _log("info", f"IDLE ENTER — GPU {temp:.0f}°C, util {util:.0f}% "
-                                                 f"for {idle_timeout}s — fan {current_pct:.0f}% → {idle_pct:.0f}%")
-                                    write_speed(fd, idle_pct, bypass_min=(idle_pct < MIN_FAN_PCT))
-                                    last_raw_speed = _pct_to_raw(idle_pct)
-                                    is_idle = True
-                                    if state is not None:
-                                        with state.lock:
-                                            state.is_idle = True
-                                    pct = idle_pct
-                                    _log("debug", f"GPU {temp:.0f}°C | IDLE (fan {idle_pct:.0f}%)")
-                                else:
-                                    # Waiting for idle timeout — normal auto mode
-                                    last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
-                                                                  min_pct, max_pct, last_raw_speed)
-                                    pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                                    _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
-                            else:
-                                # GPU is active or hot — reset idle timer
-                                idle_since = None
-                                last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
-                                                              min_pct, max_pct, last_raw_speed)
-                                pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                                _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
-                    else:
-                        # No idle timeout configured — normal auto mode
-                        last_raw_speed = _daemon_tick(fd, temp, min_temp, max_temp,
-                                                      min_pct, max_pct, last_raw_speed)
-                        pct = _map_temp_to_pct(temp, min_temp, max_temp, min_pct, max_pct)
-                        _log("debug", f"GPU {temp:.0f}°C → fan {pct:.0f}% (raw {last_raw_speed})")
-
-                if state is not None:
-                    with state.lock:
-                        state.gpu_temp = temp
-                        state.gpu_utilization = util
-                        state.gpu_temps = gpu_temps
-                        state.fan_pct = pct
-                        state.fan_raw = last_raw_speed
-                        state.last_update = time.monotonic()
-            except OSError as e:
-                _log("warn", f"device error: {e} — retrying next tick")
-            except RuntimeError as e:
-                _log("warn", f"GPU read error: {e} — retrying next tick")
-
-            time.sleep(interval)
+        while state.running:
+            for target in targets:
+                _daemon_tick(state, target)
+            time.sleep(poll_interval)
     except KeyboardInterrupt:
-        print("\n  Stopped.")
+        pass
+    finally:
+        state.running = False
+        if state.fd is not None:
+            os.close(state.fd)
+        _log("info", "Daemon stopped")
 
 
-# ─── HTTP API (for desktop UI) ───────────────────────────────────────────────
-class DaemonState:
-    """Shared state between the daemon loop and the HTTP API thread."""
+def _daemon_tick(state: DaemonState, target: FanTarget) -> None:
+    """Single tick for one fan target."""
+    fan_state = state.states[target.id]
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.gpu_temp: float = 0.0
-        self.gpu_temps: dict[str, float] = {}
-        self.gpu_names: dict[str, str] = {}
-        self.fan_pct: float = 0.0
-        self.fan_raw: int = 0
-        self.last_update: float = 0.0
-        self.fd: int | None = None
-        self.gpu_id: str = "0"
-        self.all_gpu_ids: list[str] = []
-        self.mode: str = "auto"       # "auto" or "manual"
-        self.manual_pct: float = 50.0  # fixed speed when in manual mode
-        self.is_idle: bool = False     # True when fan is at 0% due to idle timeout
-        self.gpu_utilization: float | None = None  # GPU utilization % (None if unreadable)
+    # Read GPU temperature
+    gpu = state.gpus.get(target.source_gpu_id)
+    if gpu is None:
+        _log("warn", f"[{target.id}] GPU {target.source_gpu_id} not found, skipping")
+        return
+    try:
+        temp = read_gpu_temp(gpu)
+    except RuntimeError as e:
+        _log("warn", f"[{target.id}] temp read failed: {e}")
+        return
+
+    fan_state.gpu_temp = temp
+    fan_state.gpu_utilization = read_gpu_utilization(target.source_gpu_id)
+
+    # Idle detection
+    util = fan_state.gpu_utilization
+    if util is not None and util < IDLE_UTIL_THRESHOLD and temp < IDLE_TEMP_FLOOR:
+        if fan_state.idle_since is None:
+            fan_state.idle_since = time.time()
+        if time.time() - fan_state.idle_since >= target.idle_timeout:
+            fan_state.is_idle = True
+    else:
+        fan_state.idle_since = None
+        fan_state.is_idle = False
+
+    # Determine target speed
+    if target.mode == "manual":
+        pct = target.manual_pct
+    elif fan_state.is_idle and target.idle_pct is not None:
+        pct = target.idle_pct
+    else:
+        pct = _map_temp_to_pct(temp, target.min_temp, target.max_temp,
+                               target.min_pct, target.max_pct)
+
+    # Write fan
+    try:
+        raw = _write_fan(target, pct, state.fd)
+        fan_state.fan_pct = pct
+        if raw != fan_state.last_raw:
+            if fan_state.last_raw is None:
+                _log("info", f"[{target.id}] fan set to {pct:.0f}% (raw {raw})")
+            elif raw > fan_state.last_raw:
+                _log("info", f"[{target.id}] fan speed UP   {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+            else:
+                _log("info", f"[{target.id}] fan speed DOWN {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+        fan_state.last_raw = raw
+    except (RuntimeError, ValueError) as e:
+        _log("warn", f"[{target.id}] fan write failed: {e}")
+
+    state.states[target.id] = fan_state
 
 
+# ─── HTTP API ────────────────────────────────────────────────────────────────
 class _APIHandler(BaseHTTPRequestHandler):
-    """Minimal JSON API handler for the Poweradjust 3 daemon."""
+    daemon_state: DaemonState = None  # type: ignore
 
-    state: DaemonState  # set by the server factory
+    def log_message(self, format, *args):
+        pass  # suppress default stderr logging
 
-    def _json(self, code: int, obj: dict) -> None:
-        body = json.dumps(obj).encode()
-        self.send_response(code)
+    def _json(self, data: dict, status: int = 200) -> None:
+        body = json.dumps(data).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -631,239 +570,152 @@ class _APIHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/api/health":
-            self._json(200, {"ok": True})
-        elif self.path == "/api/status":
-            with self.state.lock:
-                self._json(200, {
-                    "gpu_temp": self.state.gpu_temp,
-                    "gpu_temps": self.state.gpu_temps,
-                    "gpu_names": self.state.gpu_names,
-                    "gpu_id": self.state.gpu_id,
-                    "all_gpu_ids": self.state.all_gpu_ids,
-                    "fan_pct": self.state.fan_pct,
-                    "fan_raw": self.state.fan_raw,
-                    "last_update": self.state.last_update,
-                    "mode": self.state.mode,
-                    "manual_pct": self.state.manual_pct,
-                    "is_idle": self.state.is_idle,
-                    "gpu_utilization": self.state.gpu_utilization,
-                })
+        if self.path == "/api/status":
+            self._json(self.daemon_state.snapshot())
+        elif self.path == "/api/fans":
+            snap = self.daemon_state.snapshot()
+            self._json({"fans": snap["fans"]})
+        elif self.path.startswith("/api/fans/"):
+            parts = self.path.split("/")
+            if len(parts) == 5 and parts[4] == "state":
+                fan_id = parts[3]
+                fan = self.daemon_state.snapshot()["fans"].get(fan_id)
+                if fan:
+                    self._json(fan)
+                else:
+                    self._json({"error": f"fan '{fan_id}' not found"}, 404)
+            else:
+                self._json({"error": "not found"}, 404)
         else:
-            self._json(404, {"error": "not found"})
+            self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path == "/api/speed":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            try:
-                data = json.loads(body)
-                pct = float(data["pct"])
-            except (json.JSONDecodeError, KeyError, ValueError):
-                self._json(400, {"error": "expected JSON body: {\"pct\": 0-100}"})
-                return
-            if not 0 <= pct <= 100:
-                self._json(400, {"error": "pct must be 0-100"})
-                return
-            with self.state.lock:
-                if self.state.fd is None:
-                    self._json(503, {"error": "device not available"})
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length)) if length else {}
+
+        if self.path.startswith("/api/fans/"):
+            parts = self.path.split("/")
+            if len(parts) >= 5:
+                fan_id = parts[3]
+                action = parts[4]
+                target = self.daemon_state.targets.get(fan_id)
+                if target is None:
+                    self._json({"error": f"fan '{fan_id}' not found"}, 404)
                     return
-                try:
-                    write_speed(self.state.fd, pct)
-                    raw = _pct_to_raw(pct)
-                    self.state.fan_pct = pct
-                    self.state.fan_raw = raw
-                    self.state.manual_pct = pct
-                    self.state.mode = "manual"
-                    self.state.last_update = time.monotonic()
-                    self._json(200, {"ok": True, "pct": pct, "raw": raw, "mode": "manual"})
-                except Exception as e:
-                    self._json(500, {"error": str(e)})
-        elif self.path == "/api/mode":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            try:
-                data = json.loads(body)
-                mode = data["mode"]
-            except (json.JSONDecodeError, KeyError, ValueError):
-                self._json(400, {"error": "expected JSON body: {\"mode\": \"auto\"|\"manual\"}"})
-                return
-            if mode not in ("auto", "manual"):
-                self._json(400, {"error": "mode must be 'auto' or 'manual'"})
-                return
-            with self.state.lock:
-                self.state.mode = mode
-                self.state.last_update = time.monotonic()
-                if mode == "manual":
-                    self.state.fan_pct = self.state.manual_pct
-                    self.state.fan_raw = _pct_to_raw(self.state.manual_pct)
-                self._json(200, {"ok": True, "mode": mode})
-        elif self.path == "/api/gpu":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            try:
-                data = json.loads(body)
-                new_gpu_id = str(data["gpu_id"])
-            except (json.JSONDecodeError, KeyError, ValueError):
-                self._json(400, {"error": "expected JSON body: {\"gpu_id\": \"...\"}"})
-                return
-            with self.state.lock:
-                valid_ids = self.state.all_gpu_ids
-                if valid_ids and new_gpu_id not in valid_ids:
-                    # Allow partial match (e.g. "83:00.0" matches "0000:83:00.0")
-                    if not any(vid.endswith(new_gpu_id) or new_gpu_id.endswith(vid) for vid in valid_ids):
-                        self._json(400, {"error": f"unknown gpu_id '{new_gpu_id}', valid: {valid_ids}"})
+
+                if action == "speed":
+                    pct = body.get("pct")
+                    if pct is None or not 0 <= pct <= 100:
+                        self._json({"error": "pct must be 0-100"}, 400)
                         return
-                self.state.gpu_id = new_gpu_id
-                self.state.last_update = time.monotonic()
-                self._json(200, {"ok": True, "gpu_id": new_gpu_id})
+                    target.mode = "manual"
+                    target.manual_pct = float(pct)
+                    self.daemon_state.states[fan_id].mode = "manual"
+                    self.daemon_state.states[fan_id].manual_pct = float(pct)
+                    self._json({"ok": True, "fan": fan_id, "pct": pct})
+                elif action == "mode":
+                    mode = body.get("mode")
+                    if mode not in ("auto", "manual"):
+                        self._json({"error": "mode must be 'auto' or 'manual'"}, 400)
+                        return
+                    target.mode = mode
+                    self.daemon_state.states[fan_id].mode = mode
+                    self._json({"ok": True, "fan": fan_id, "mode": mode})
+                else:
+                    self._json({"error": "not found"}, 404)
+            else:
+                self._json({"error": "not found"}, 404)
         else:
-            self._json(404, {"error": "not found"})
-
-    def log_message(self, format, *args):
-        _log("debug", f"API: {format % args}")
+            self._json({"error": "not found"}, 404)
 
 
-def start_api_server(state: DaemonState, port: int) -> ThreadingHTTPServer:
-    """Create and start the HTTP API server in a daemon thread."""
-    handler = type("BoundHandler", (_APIHandler,), {"state": state})
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def start_api_server(state: DaemonState, port: int = 8765) -> threading.Thread:
+    _APIHandler.daemon_state = state
+    server = ThreadingHTTPServer(("127.0.0.1", port), _APIHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
     _log("info", f"API server listening on http://127.0.0.1:{port}")
-    return server
+    return t
 
 
-# ─── Main ────────────────────────────────────────────────────────────────────
-def main():
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Aquacomputer Poweradjust 3 fan speed controller (Linux)"
-    )
-    parser.add_argument(
-        '--device', '-d', default='/dev/hidraw0',
-        help="HID device path (default: /dev/hidraw0)"
-    )
-    parser.add_argument(
-        '--set-speed', '-s', type=float, metavar='PCT',
-        help="Set fan speed to PCT%% (0-100)"
-    )
-    parser.add_argument(
-        '--status', action='store_true',
-        help="Display current status (RPM, temperature, flow)"
-    )
-    parser.add_argument(
-        '--read-config', action='store_true',
-        help="Dump the current config report"
-    )
-    parser.add_argument(
-        '--monitor', '-m', type=int, metavar='SECS',
-        help="Monitor status every SECS seconds (Ctrl+C to stop)"
-    )
-    parser.add_argument(
-        '--daemon', action='store_true',
-        help="Run as daemon: map GPU temp to fan speed"
-    )
-    parser.add_argument(
-        '--gpu-id', default='0',
-        help="GPU index or PCI bus ID for nvidia-smi (default: 0, e.g. 0000:83:00.0)"
-    )
-    parser.add_argument(
-        '--min-temp', type=float, default=30.0,
-        help="GPU temp (°C) mapped to min-pct (default: 30)"
-    )
-    parser.add_argument(
-        '--max-temp', type=float, default=80.0,
-        help="GPU temp (°C) mapped to max-pct (default: 80)"
-    )
-    parser.add_argument(
-        '--min-pct', type=float, default=25.0,
-        help="Fan speed %% at min-temp (default: 25)"
-    )
-    parser.add_argument(
-        '--max-pct', type=float, default=100.0,
-        help="Fan speed %% at max-temp (default: 100)"
-    )
-    parser.add_argument(
-        '--interval', type=int, default=5,
-        help="Daemon poll interval in seconds (default: 5)"
-    )
-    parser.add_argument(
-        '--api-port', type=int, default=8765,
-        help="HTTP API port for desktop UI (default: 8765, 0 to disable)"
-    )
-    parser.add_argument(
-        '--mode', choices=['auto', 'manual'], default='auto',
-        help="Initial control mode: auto (temp-based) or manual (fixed speed, default: auto)"
-    )
-    parser.add_argument(
-        '--manual-pct', type=float, default=50.0,
-        help="Fixed fan speed %% when starting in manual mode (default: 50)"
-    )
-    parser.add_argument(
-        '--idle-timeout', type=int, default=600,
-        help="Seconds of low GPU utilization (<5%%) and cool temp (<45°C) before fan drops to idle speed (0 to disable, default: 600)"
-    )
-    parser.add_argument(
-        '--idle-pct', type=float, default=None,
-        help="Fan speed %% during idle (default: same as --min-pct)"
-    )
-
+        description="Aquacomputer Poweradjust 3 — Linux fan speed controller")
+    parser.add_argument("--set-speed", type=float, metavar="PCT",
+                        help="Set fan speed to PCT%% (0-100)")
+    parser.add_argument("--status", action="store_true",
+                        help="Show current device status")
+    parser.add_argument("--config", type=str, metavar="FILE",
+                        help="JSON config file with fan targets")
+    parser.add_argument("--daemon", action="store_true",
+                        help="Run as daemon (polls temps, adjusts fans)")
+    parser.add_argument("--poll-interval", type=float, default=2.0,
+                        help="Poll interval in seconds (default: 2.0)")
+    parser.add_argument("--api-port", type=int, default=8765,
+                        help="HTTP API port (default: 8765)")
+    # Backward-compat single-fan args
+    parser.add_argument("--gpu-id", type=str, default=None,
+                        help="GPU PCI bus ID to monitor (single-fan mode)")
+    parser.add_argument("--min-temp", type=float, default=30.0,
+                        help="Min temp for fan curve (default: 30)")
+    parser.add_argument("--max-temp", type=float, default=80.0,
+                        help="Max temp for fan curve (default: 80)")
+    parser.add_argument("--min-pct", type=float, default=25.0,
+                        help="Min fan %% (default: 25)")
+    parser.add_argument("--max-pct", type=float, default=100.0,
+                        help="Max fan %% (default: 100)")
+    parser.add_argument("--idle-timeout", type=int, default=600,
+                        help="Idle timeout in seconds (default: 600)")
+    parser.add_argument("--idle-pct", type=float, default=None,
+                        help="Fan %% when idle (default: min-pct)")
     args = parser.parse_args()
 
-    if (args.set_speed is None and not args.status and not args.read_config
-            and not args.monitor and not args.daemon):
-        parser.print_help()
-        sys.exit(0)
-
-    fd = open_device(args.device)
-    try:
-        if args.set_speed is not None:
-            write_speed(fd, args.set_speed)
-            print(f"  Fan speed set to {args.set_speed:.0f}%")
-            time.sleep(0.2)
-
-        if args.status:
-            print("  Status:")
-            show_status(fd)
-
-        if args.read_config:
-            print("  Config:")
-            show_config(fd)
-
-        if args.monitor:
-            print(f"  Monitoring every {args.monitor}s (Ctrl+C to stop):")
-            print()
-            try:
-                while True:
-                    ts = time.strftime("%H:%M:%S")
-                    try:
-                        st = read_status(fd, timeout=args.monitor)
-                        rpm = struct.unpack_from('<H', st, ST_FAN_RPM_OFFSET)[0]
-                        temp1 = struct.unpack_from('<H', st, ST_TEMP1_OFFSET)[0] / 10.0
-                        voltage = struct.unpack_from('<H', st, ST_FAN_VOLTAGE_OFFSET)[0] / 10.0
-                        print(f"  [{ts}]  RPM: {rpm:>5}  Temp: {temp1:.1f}°C  Voltage: {voltage:.1f}V")
-                    except TimeoutError:
-                        print(f"  [{ts}]  (no data)")
-                    time.sleep(args.monitor)
-            except KeyboardInterrupt:
-                print("\n  Stopped.")
-
-        if args.daemon:
-            state = DaemonState()
-            state.fd = fd
-            state.gpu_id = args.gpu_id
-            state.mode = args.mode
-            state.manual_pct = args.manual_pct
-            if args.api_port > 0:
-                start_api_server(state, args.api_port)
-            run_daemon(fd, args.gpu_id, args.min_temp, args.max_temp,
-                       args.min_pct, args.max_pct, args.interval, state,
-                       idle_timeout=args.idle_timeout,
-                       idle_pct=args.idle_pct)
-    finally:
+    # One-shot commands
+    if args.set_speed is not None:
+        fd = open_device("/dev/hidraw0")
+        write_speed(fd, args.set_speed)
+        print(f"Speed set to {args.set_speed:.0f}%")
         os.close(fd)
+        return
+
+    if args.status:
+        fd = open_device("/dev/hidraw0")
+        show_status(fd)
+        os.close(fd)
+        return
+
+    # Daemon mode
+    if args.daemon:
+        if args.config:
+            targets = load_config(args.config)
+        elif args.gpu_id:
+            # Backward compat: build a single HID target from CLI args
+            targets = [FanTarget(
+                id="pa3",
+                name="Poweradjust 3",
+                source_gpu_id=args.gpu_id,
+                output_type="hid",
+                min_temp=args.min_temp,
+                max_temp=args.max_temp,
+                min_pct=args.min_pct,
+                max_pct=args.max_pct,
+                idle_timeout=args.idle_timeout,
+                idle_pct=args.idle_pct,
+            )]
+        else:
+            parser.error("--daemon requires --config or --gpu-id")
+
+        # Start API server in a thread, then run daemon loop
+        state = DaemonState(targets)
+        gpus = enumerate_gpus()
+        state.gpus = {g.id: g for g in gpus}
+        start_api_server(state, args.api_port)
+        run_daemon(targets, args.poll_interval)
+        return
+
+    parser.print_help()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

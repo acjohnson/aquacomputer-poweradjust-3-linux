@@ -17,19 +17,19 @@ def test_speed_byte_100():
 
 
 def test_speed_byte_50():
-    assert poweradjust3._pct_to_raw(50) == 128  # round(127.5) = 128
+    assert poweradjust3._pct_to_raw(50) == 128
 
 
 def test_speed_byte_25():
-    assert poweradjust3._pct_to_raw(25) == 64   # round(63.75) = 64
+    assert poweradjust3._pct_to_raw(25) == 64
 
 
 def test_speed_byte_75():
-    assert poweradjust3._pct_to_raw(75) == 191  # round(191.25) = 191
+    assert poweradjust3._pct_to_raw(75) == 191
 
 
 def test_speed_byte_47():
-    assert poweradjust3._pct_to_raw(47) == 120  # round(119.85) = 120
+    assert poweradjust3._pct_to_raw(47) == 120
 
 
 def test_speed_byte_clamps_low():
@@ -56,48 +56,37 @@ def test_write_speed_writes_correct_bytes():
     mock_fd = MagicMock()
     with patch("poweradjust3.os.write", side_effect=mock_fd):
         poweradjust3.write_speed(99, 50.0)
-
     calls = mock_fd.call_args_list
     assert len(calls) == 2
-
-    # First write: 46-byte report
     report = calls[0][0][1]
     assert len(report) == 46
     assert report[0] == 0x04
     assert report[1] == 0x01
-    assert report[2] == 128  # 50% → raw 128
-
-    # Second write: 6-byte commit
+    assert report[2] == 128
     commit = calls[1][0][1]
     assert commit == bytes([0x01, 0x02, 0x00, 0x00, 0x00, 0x00])
 
 
 def test_write_speed_clamps_below_minimum():
-    """Speeds below 47% are clamped to 47% (fan stops below this)."""
     mock_fd = MagicMock()
     with patch("poweradjust3.os.write", side_effect=mock_fd):
         poweradjust3.write_speed(99, 25.0)
-
     report = mock_fd.call_args_list[0][0][1]
-    assert report[2] == 120  # 47% → raw 120
+    assert report[2] == 120
 
 
 def test_write_speed_at_minimum():
-    """47% passes through unchanged."""
     mock_fd = MagicMock()
     with patch("poweradjust3.os.write", side_effect=mock_fd):
         poweradjust3.write_speed(99, 47.0)
-
     report = mock_fd.call_args_list[0][0][1]
     assert report[2] == 120
 
 
 def test_write_speed_zero_clamped():
-    """0% is clamped to 47% minimum."""
     mock_fd = MagicMock()
     with patch("poweradjust3.os.write", side_effect=mock_fd):
         poweradjust3.write_speed(99, 0.0)
-
     report = mock_fd.call_args_list[0][0][1]
     assert report[2] == 120
 
@@ -105,9 +94,8 @@ def test_write_speed_zero_clamped():
 # ─── read_speed ──────────────────────────────────────────────────────────────
 
 def test_read_speed_returns_offset_13():
-    """read_speed extracts byte at offset 13 from the config report."""
     fake_config = bytearray(50)
-    fake_config[13] = 128  # 50%
+    fake_config[13] = 128
     with patch("poweradjust3.hidioctl_feature_read", return_value=bytes(fake_config)):
         speed = poweradjust3.read_speed(99)
     assert speed == 128
@@ -129,7 +117,7 @@ def test_read_speed_max():
     assert speed == 255
 
 
-# ─── Linear temp→pct mapping (daemon logic) ─────────────────────────────────
+# ─── Linear temp→pct mapping ─────────────────────────────────────────────────
 
 def test_map_temp_below_range():
     assert poweradjust3._map_temp_to_pct(20, 30, 80, 47, 100) == 47
@@ -148,361 +136,698 @@ def test_map_temp_at_max():
 
 
 def test_map_temp_midpoint():
-    # (55-30)/(80-30) = 0.5 → 47 + 0.5*(100-47) = 73.5
     assert poweradjust3._map_temp_to_pct(55, 30, 80, 47, 100) == pytest.approx(73.5)
 
 
 def test_map_temp_quarter():
-    # (42.5-30)/(80-30) = 0.25 → 47 + 0.25*53 = 60.25
     assert poweradjust3._map_temp_to_pct(42.5, 30, 80, 47, 100) == pytest.approx(60.25)
 
 
-# ─── Quantized change detection ──────────────────────────────────────────────
+# ─── FanTarget serialization ─────────────────────────────────────────────────
 
-def test_change_detection_same_speed():
-    """No write when raw byte doesn't change."""
-    # 60°C → pct 78.8 → raw 201
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3._daemon_tick(99, 60, 30, 80, 47, 100, last_raw=201)
-    mock_fd.assert_not_called()
+def test_fan_target_to_dict():
+    t = poweradjust3.FanTarget(
+        id="pa3", name="Poweradjust 3", source_gpu_id="0000:83:00.0",
+        output_type="hid", min_temp=30.0, max_temp=80.0,
+        min_pct=47.0, max_pct=100.0, idle_timeout=600, idle_pct=25.0,
+    )
+    d = t.to_dict()
+    assert d["id"] == "pa3"
+    assert d["name"] == "Poweradjust 3"
+    assert d["source_gpu_id"] == "0000:83:00.0"
+    assert d["output_type"] == "hid"
+    assert d["min_temp"] == 30.0
+    assert d["max_temp"] == 80.0
+    assert d["min_pct"] == 47.0
+    assert d["max_pct"] == 100.0
+    assert d["idle_timeout"] == 600
+    assert d["idle_pct"] == 25.0
+    assert d["mode"] == "auto"
+    assert d["manual_pct"] == 50.0
 
 
-def test_change_detection_different_speed():
-    """Write when raw byte changes."""
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3._daemon_tick(99, 70, 30, 80, 47, 100, last_raw=178)
-    assert mock_fd.call_count == 2  # speed write + commit
+def test_fan_target_from_dict():
+    d = {
+        "id": "gpu0", "name": "GTX 1080 Ti", "source_gpu_id": "0000:05:00.0",
+        "output_type": "nvidia-smi", "min_temp": 40.0, "max_temp": 85.0,
+        "min_pct": 30.0, "max_pct": 100.0, "idle_timeout": 300,
+        "idle_pct": 20.0, "mode": "manual", "manual_pct": 65.0,
+    }
+    t = poweradjust3.FanTarget.from_dict(d)
+    assert t.id == "gpu0"
+    assert t.name == "GTX 1080 Ti"
+    assert t.source_gpu_id == "0000:05:00.0"
+    assert t.output_type == "nvidia-smi"
+    assert t.min_temp == 40.0
+    assert t.max_temp == 85.0
+    assert t.min_pct == 30.0
+    assert t.max_pct == 100.0
+    assert t.idle_timeout == 300
+    assert t.idle_pct == 20.0
+    assert t.mode == "manual"
+    assert t.manual_pct == 65.0
 
 
-def test_change_detection_first_tick():
-    """First tick always writes (last_raw is None)."""
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3._daemon_tick(99, 60, 30, 80, 47, 100, last_raw=None)
-    assert mock_fd.call_count == 2
+def test_fan_target_roundtrip():
+    t = poweradjust3.FanTarget(
+        id="x", name="Test", source_gpu_id="0", output_type="nvidia-smi",
+        min_temp=35.0, max_temp=90.0, min_pct=20.0, max_pct=95.0,
+        idle_timeout=120, idle_pct=15.0, mode="manual", manual_pct=42.0,
+    )
+    t2 = poweradjust3.FanTarget.from_dict(t.to_dict())
+    assert t2 == t
+
+
+def test_fan_target_from_dict_defaults():
+    d = {"id": "a", "source_gpu_id": "0"}
+    t = poweradjust3.FanTarget.from_dict(d)
+    assert t.name == "a"
+    assert t.output_type == "hid"
+    assert t.min_temp == 30.0
+    assert t.max_temp == 80.0
+    assert t.min_pct == 25.0
+    assert t.max_pct == 100.0
+    assert t.idle_timeout == 600
+    assert t.idle_pct is None
+    assert t.mode == "auto"
+    assert t.manual_pct == 50.0
+
+
+# ─── DaemonState ─────────────────────────────────────────────────────────────
+
+def _make_target(fan_id="pa3", output_type="hid", **kwargs):
+    defaults = dict(
+        id=fan_id, name=fan_id, source_gpu_id="0000:83:00.0",
+        output_type=output_type, min_temp=30.0, max_temp=80.0,
+        min_pct=47.0, max_pct=100.0,
+    )
+    defaults.update(kwargs)
+    return poweradjust3.FanTarget(**defaults)
+
+
+def _make_state(targets=None, **kwargs):
+    if targets is None:
+        targets = [_make_target()]
+    state = poweradjust3.DaemonState(targets)
+    for k, v in kwargs.items():
+        setattr(state, k, v)
+    return state
+
+
+def test_daemon_state_init():
+    t1 = _make_target("pa3")
+    t2 = _make_target("gpu0", output_type="nvidia-smi")
+    state = poweradjust3.DaemonState([t1, t2])
+    assert "pa3" in state.targets
+    assert "gpu0" in state.targets
+    assert "pa3" in state.states
+    assert "gpu0" in state.states
+    assert state.states["pa3"].mode == "auto"
+    assert state.states["gpu0"].mode == "auto"
+    assert state.fd is None
+    assert state.running is False
+
+
+def test_daemon_state_get_set():
+    state = _make_state()
+    s = state.get_state("pa3")
+    assert s is not None
+    s.gpu_temp = 65.0
+    state.set_state("pa3", s)
+    assert state.get_state("pa3").gpu_temp == 65.0
+
+
+def test_daemon_state_get_missing():
+    state = _make_state()
+    assert state.get_state("nonexistent") is None
+
+
+def test_daemon_state_snapshot():
+    t = _make_target("pa3")
+    state = poweradjust3.DaemonState([t])
+    state.states["pa3"].gpu_temp = 55.0
+    state.states["pa3"].fan_pct = 73.5
+    state.states["pa3"].last_raw = 187
+    snap = state.snapshot()
+    assert "fans" in snap
+    assert "pa3" in snap["fans"]
+    assert snap["fans"]["pa3"]["target"]["id"] == "pa3"
+    assert snap["fans"]["pa3"]["state"]["gpu_temp"] == 55.0
+    assert snap["fans"]["pa3"]["state"]["fan_pct"] == 73.5
+    assert snap["fans"]["pa3"]["state"]["last_raw"] == 187
+
+
+# ─── _daemon_tick ────────────────────────────────────────────────────────────
+
+def _make_tick_state(temp=60.0, util=80.0):
+    """Build a DaemonState with one HID target and a GPU entry for tick testing."""
+    target = _make_target("pa3")
+    state = poweradjust3.DaemonState([target])
+    gpu = poweradjust3.GpuInfo(
+        id="0000:83:00.0", name="Test GPU",
+        sources=["nvidia-smi"],
+    )
+    state.gpus["0000:83:00.0"] = gpu
+    state.states["pa3"].gpu_temp = temp
+    state.states["pa3"].gpu_utilization = util
+    return state
+
+
+def test_daemon_tick_same_speed_no_log():
+    """_daemon_tick always writes, but skips the log when raw == last_raw."""
+    state = _make_tick_state(temp=60.0)
+    state.states["pa3"].last_raw = 128
+    state.states["pa3"].fan_pct = 78.8
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=80.0), \
+         patch("poweradjust3._write_fan", return_value=128) as mock_write, \
+         patch("poweradjust3._log") as mock_log:
+        poweradjust3._daemon_tick(state, state.targets["pa3"])
+    mock_write.assert_called_once()
+    # No "fan set to" or "fan speed UP/DOWN" log should be emitted
+    for call in mock_log.call_args_list:
+        assert "fan set to" not in str(call)
+        assert "fan speed" not in str(call)
+
+
+def test_daemon_tick_different_speed_writes():
+    state = _make_tick_state(temp=60.0)
+    state.states["pa3"].last_raw = 0  # different from computed
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=80.0), \
+         patch("poweradjust3._write_fan", return_value=128) as mock_write:
+        poweradjust3._daemon_tick(state, state.targets["pa3"])
+    mock_write.assert_called_once()
+    args = mock_write.call_args[0]
+    assert args[0] is state.targets["pa3"]
+    # (60-30)/(80-30) * (100-47) + 47 = 78.8
+    assert args[1] == pytest.approx(78.8)
+
+
+def test_daemon_tick_first_tick_writes():
+    state = _make_tick_state(temp=60.0)
+    state.states["pa3"].last_raw = None
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=80.0), \
+         patch("poweradjust3._write_fan", return_value=128) as mock_write:
+        poweradjust3._daemon_tick(state, state.targets["pa3"])
+    mock_write.assert_called_once()
+
+
+def test_daemon_tick_gpu_not_found():
+    state = _make_tick_state(temp=60.0)
+    state.gpus = {}  # no GPU registered
+    with patch("poweradjust3._write_fan") as mock_write:
+        poweradjust3._daemon_tick(state, state.targets["pa3"])
+    mock_write.assert_not_called()
+
+
+def test_daemon_tick_manual_mode():
+    state = _make_tick_state(temp=60.0)
+    state.targets["pa3"].mode = "manual"
+    state.targets["pa3"].manual_pct = 75.0
+    state.states["pa3"].last_raw = 0
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=80.0), \
+         patch("poweradjust3._write_fan", return_value=191) as mock_write:
+        poweradjust3._daemon_tick(state, state.targets["pa3"])
+    mock_write.assert_called_once()
+    assert mock_write.call_args[0][1] == pytest.approx(75.0)
+
+
+def test_daemon_tick_nvidia_smi_output():
+    target = _make_target("gpu0", output_type="nvidia-smi", source_gpu_id="0000:05:00.0")
+    state = poweradjust3.DaemonState([target])
+    gpu = poweradjust3.GpuInfo(
+        id="0000:05:00.0", name="GTX 1080 Ti",
+        sources=["nvidia-smi"],
+    )
+    state.gpus["0000:05:00.0"] = gpu
+    with patch("poweradjust3.read_gpu_temp", return_value=70.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=90.0), \
+         patch("poweradjust3._write_fan", return_value=150) as mock_write:
+        poweradjust3._daemon_tick(state, target)
+    mock_write.assert_called_once()
+    # (70-30)/(80-30) * (100-47) + 47 = 89.4
+    assert mock_write.call_args[0][1] == pytest.approx(89.4)
 
 
 # ─── read_gpu_temp ───────────────────────────────────────────────────────────
 
-def test_read_gpu_temp_success():
-    mock_result = MagicMock()
-    mock_result.returncode = 0
-    mock_result.stdout = "60\n"
-    gpu = poweradjust3.GpuInfo(id="0", name="Test GPU", sources=["nvidia-smi"])
-    with patch("poweradjust3.subprocess.run", return_value=mock_result) as mock_run:
+def test_read_gpu_temp_nvidia_smi():
+    gpu = poweradjust3.GpuInfo(id="0000:83:00.0", name="Tesla P40", sources=["nvidia-smi"])
+    with patch("poweradjust3.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(stdout="55\n", returncode=0)
         temp = poweradjust3.read_gpu_temp(gpu)
-    assert temp == 60.0
-    mock_run.assert_called_once()
-    cmd = mock_run.call_args[0][0]
-    assert "nvidia-smi" in cmd
-    assert "--id=0" in cmd
+    assert temp == 55.0
 
 
-def test_read_gpu_temp_failure():
-    mock_result = MagicMock()
-    mock_result.returncode = 1
-    mock_result.stderr = "GPU is not available\n"
-    gpu = poweradjust3.GpuInfo(id="0", name="Test GPU", sources=["nvidia-smi"])
-    with patch("poweradjust3.subprocess.run", return_value=mock_result):
-        with pytest.raises(RuntimeError, match="nvidia-smi failed"):
-            poweradjust3.read_gpu_temp(gpu)
+def test_read_gpu_temp_dispatch_hwmon():
+    """read_gpu_temp dispatches to hwmon when hwmon is in sources."""
+    gpu = poweradjust3.GpuInfo(id="0000:83:00.0", name="Tesla P40", sources=["hwmon"])
+    with patch("poweradjust3.read_gpu_temp_hwmon", return_value=55.0) as mock_hwmon:
+        temp = poweradjust3.read_gpu_temp(gpu)
+    mock_hwmon.assert_called_once_with("0000:83:00.0")
+    assert temp == 55.0
 
 
-# ─── Log level filtering ─────────────────────────────────────────────────────
+# ─── Log level ───────────────────────────────────────────────────────────────
 
-def test_log_info_shown_at_info_level(capsys):
-    with patch.object(poweradjust3, "_LOG_THRESHOLD", 1):
-        poweradjust3._log("info", "test message")
-    out = capsys.readouterr().out
-    assert "test message" in out
+def test_log_level_default():
+    assert poweradjust3.LOG_LEVEL == "info"
 
 
-def test_log_debug_hidden_at_info_level(capsys):
-    with patch.object(poweradjust3, "_LOG_THRESHOLD", 1):
-        poweradjust3._log("debug", "hidden message")
-    out = capsys.readouterr().out
-    assert "hidden message" not in out
+def test_log_level_env_var():
+    with patch.dict("os.environ", {"PA3_LOG_LEVEL": "DEBUG"}):
+        import importlib
+        importlib.reload(poweradjust3)
+        assert poweradjust3.LOG_LEVEL == "debug"
+    import importlib
+    importlib.reload(poweradjust3)
 
 
-def test_log_debug_shown_at_debug_level(capsys):
-    with patch.object(poweradjust3, "_LOG_THRESHOLD", 0):
-        poweradjust3._log("debug", "visible message")
-    out = capsys.readouterr().out
-    assert "visible message" in out
+def test_log_level_lowercase():
+    """LOG_LEVEL is always lowercased regardless of input case."""
+    with patch.dict("os.environ", {"PA3_LOG_LEVEL": "WARNING"}):
+        import importlib
+        importlib.reload(poweradjust3)
+        assert poweradjust3.LOG_LEVEL == "warning"
+    import importlib
+    importlib.reload(poweradjust3)
 
 
-def test_log_warn_hidden_at_warn_level(capsys):
-    with patch.object(poweradjust3, "_LOG_THRESHOLD", 2):
-        poweradjust3._log("info", "suppressed")
-    out = capsys.readouterr().out
-    assert "suppressed" not in out
+def test_log_debug_suppressed_by_default():
+    """Debug messages are suppressed when LOG_LEVEL is 'info' (default)."""
+    with patch("builtins.print") as mock_print:
+        poweradjust3._log("debug", "test message")
+    mock_print.assert_not_called()
 
 
-def test_log_warn_shown_at_warn_level(capsys):
-    with patch.object(poweradjust3, "_LOG_THRESHOLD", 2):
-        poweradjust3._log("warn", "warning shown")
-    out = capsys.readouterr().out
-    assert "warning shown" in out
+def test_log_info_prints_by_default():
+    """Info messages are printed when LOG_LEVEL is 'info' (default)."""
+    with patch("builtins.print") as mock_print:
+        poweradjust3._log("info", "hello")
+    mock_print.assert_called_once()
+    assert "hello" in mock_print.call_args[0][0]
 
 
 # ─── HTTP API ────────────────────────────────────────────────────────────────
 
-import io
-import json as _json
-from http.server import ThreadingHTTPServer
-from unittest.mock import patch as _patch
+def _make_api_state():
+    """Build a DaemonState with two fans for API testing."""
+    t1 = _make_target("pa3", output_type="hid")
+    t2 = _make_target("gpu0", output_type="nvidia-smi", source_gpu_id="0000:05:00.0")
+    state = poweradjust3.DaemonState([t1, t2])
+    state.states["pa3"].gpu_temp = 55.0
+    state.states["pa3"].fan_pct = 73.5
+    state.states["gpu0"].gpu_temp = 45.0
+    state.states["gpu0"].fan_pct = 30.0
+    return state
 
 
-def _make_api_server():
-    """Create a bound API handler with a fresh DaemonState."""
-    state = poweradjust3.DaemonState()
-    state.gpu_temp = 55.0
-    state.fan_pct = 73.5
-    state.fan_raw = 187
-    state.last_update = 1000.0
-    state.fd = None
-    handler = type("TestHandler", (poweradjust3._APIHandler,), {"state": state})
-    return handler, state
-
-
-def _request(handler_cls, method: str, path: str, body: bytes = b""):
-    """Simulate an HTTP request against the handler without a real socket."""
-    # Build a fake request/response pair
-    rfile = io.BytesIO(body)
-    wfile = io.BytesIO()
-
-    # Bypass __init__ (which calls setup() needing a real socket)
-    handler = object.__new__(handler_cls)
-    handler.rfile = rfile
-    handler.wfile = wfile
+def _make_api_handler(state, path, method="GET", body=None):
+    """Create a mock _APIHandler with the given path and method."""
+    handler = poweradjust3._APIHandler.__new__(poweradjust3._APIHandler)
+    handler.daemon_state = state
     handler.path = path
     handler.command = method
-    handler.headers = {"Content-Length": str(len(body))}
-    handler.request_version = "HTTP/1.1"
-    handler.client_address = ("127.0.0.1", 0)
     handler.requestline = f"{method} {path} HTTP/1.1"
-    handler.protocol_version = "HTTP/1.1"
-    handler.close_connection = True
+    handler.rfile = MagicMock()
+    handler.wfile = MagicMock()
+    handler._body = body
+    # Capture status code from send_response
+    def _capture_send_response(code, *args, **kwargs):
+        handler._code = code
+    handler.send_response = _capture_send_response
+    handler.send_header = MagicMock()
+    handler.end_headers = MagicMock()
+    # Headers for POST requests
+    if body is not None:
+        import json as _json
+        encoded = _json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+    else:
+        handler.headers = {}
+    return handler
 
-    if method == "GET":
-        handler.do_GET()
-    elif method == "POST":
-        handler.do_POST()
 
-    wfile.seek(0)
-    raw = wfile.read()
-    # Parse status line + headers + body
-    parts = raw.split(b"\r\n\r\n", 1)
-    headers_raw = parts[0].decode()
-    resp_body = parts[1] if len(parts) > 1 else b""
-    status_line = headers_raw.split("\r\n")[0]
-    status_code = int(status_line.split()[1])
-    return status_code, _json.loads(resp_body)
-
-
-def test_api_health():
-    handler_cls, _ = _make_api_server()
-    code, body = _request(handler_cls, "GET", "/api/health")
-    assert code == 200
-    assert body == {"ok": True}
+def _send_request(handler, body=None):
+    """Simulate a request and return (status_code, response_dict)."""
+    if body is not None:
+        import json as _json
+        encoded = _json.dumps(body).encode()
+        handler.rfile.read.return_value = encoded
+        handler.headers["Content-Length"] = str(len(encoded))
+    else:
+        handler.rfile.read.return_value = b""
+    handler.do_GET() if handler.command == "GET" else handler.do_POST()
+    handler.wfile.write.assert_called()
+    raw = handler.wfile.write.call_args[0][0]
+    import json as _json
+    data = _json.loads(raw)
+    return handler._code, data
 
 
 def test_api_status():
-    handler_cls, state = _make_api_server()
-    code, body = _request(handler_cls, "GET", "/api/status")
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/status")
+    code, data = _send_request(handler)
     assert code == 200
-    assert body["gpu_temp"] == 55.0
-    assert body["fan_pct"] == 73.5
-    assert body["fan_raw"] == 187
+    assert "fans" in data
+    assert "pa3" in data["fans"]
+    assert "gpu0" in data["fans"]
+    assert data["fans"]["pa3"]["state"]["gpu_temp"] == 55.0
+    assert data["fans"]["gpu0"]["state"]["fan_pct"] == 30.0
 
 
-def test_api_status_404():
-    handler_cls, _ = _make_api_server()
-    code, body = _request(handler_cls, "GET", "/api/nonexistent")
+def test_api_fans_list():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans")
+    code, data = _send_request(handler)
+    assert code == 200
+    assert "fans" in data
+    assert "pa3" in data["fans"]
+    assert "gpu0" in data["fans"]
+
+
+def test_api_fan_state():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/pa3/state")
+    code, data = _send_request(handler)
+    assert code == 200
+    assert "target" in data
+    assert "state" in data
+    assert data["target"]["id"] == "pa3"
+    assert data["state"]["gpu_temp"] == 55.0
+
+
+def test_api_fan_state_not_found():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/nonexistent/state")
+    code, data = _send_request(handler)
     assert code == 404
+    assert "not found" in data["error"]
 
 
-def test_api_speed_no_device():
-    """POST /api/speed returns 503 when no device fd is set."""
-    handler_cls, state = _make_api_server()
-    state.fd = None
-    body = _json.dumps({"pct": 75}).encode()
-    code, resp = _request(handler_cls, "POST", "/api/speed", body)
-    assert code == 503
-
-
-def test_api_speed_invalid_json():
-    handler_cls, _ = _make_api_server()
-    code, body = _request(handler_cls, "POST", "/api/speed", b"not json")
-    assert code == 400
-
-
-def test_api_speed_out_of_range():
-    handler_cls, _ = _make_api_server()
-    body = _json.dumps({"pct": 150}).encode()
-    code, resp = _request(handler_cls, "POST", "/api/speed", body)
-    assert code == 400
-
-
-def test_api_speed_success():
-    """POST /api/speed with valid pct calls write_speed and updates state."""
-    handler_cls, state = _make_api_server()
-    state.fd = 99  # fake fd
-    body = _json.dumps({"pct": 75}).encode()
-    with _patch("poweradjust3.os.write") as mock_write:
-        code, resp = _request(handler_cls, "POST", "/api/speed", body)
+def test_api_fan_speed_set():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/pa3/speed", method="POST")
+    code, data = _send_request(handler, body={"pct": 75.0})
     assert code == 200
-    assert resp["ok"] is True
-    assert resp["pct"] == 75.0
-    assert resp["raw"] == 191  # 75% → raw 191
-    assert state.fan_pct == 75.0
-    assert state.fan_raw == 191
-    assert mock_write.call_count == 2  # speed + commit
+    assert data["ok"] is True
+    assert data["fan"] == "pa3"
+    assert data["pct"] == 75.0
+    assert state.targets["pa3"].mode == "manual"
+    assert state.targets["pa3"].manual_pct == 75.0
 
 
-def test_api_speed_404():
-    handler_cls, _ = _make_api_server()
-    code, body = _request(handler_cls, "POST", "/api/unknown", b"{}")
+def test_api_fan_speed_invalid_pct():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/pa3/speed", method="POST")
+    code, data = _send_request(handler, body={"pct": 150})
+    assert code == 400
+    assert "error" in data
+
+
+def test_api_fan_speed_not_found():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/nonexistent/speed", method="POST")
+    code, data = _send_request(handler, body={"pct": 50})
     assert code == 404
+    assert "not found" in data["error"]
 
 
-# ─── Mode toggle ─────────────────────────────────────────────────────────────
-
-def test_daemon_state_defaults():
-    """DaemonState initializes with mode='auto' and manual_pct=50.0."""
-    state = poweradjust3.DaemonState()
-    assert state.mode == "auto"
-    assert state.manual_pct == 50.0
-
-
-def test_api_status_includes_mode():
-    """GET /api/status returns mode and manual_pct fields."""
-    handler_cls, state = _make_api_server()
-    code, body = _request(handler_cls, "GET", "/api/status")
+def test_api_fan_mode_set():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/pa3/mode", method="POST")
+    code, data = _send_request(handler, body={"mode": "manual"})
     assert code == 200
-    assert body["mode"] == "auto"
-    assert body["manual_pct"] == 50.0
+    assert data["ok"] is True
+    assert data["fan"] == "pa3"
+    assert data["mode"] == "manual"
+    assert state.targets["pa3"].mode == "manual"
 
 
-def test_api_mode_set_manual():
-    """POST /api/mode with mode='manual' updates state."""
-    handler_cls, state = _make_api_server()
-    body = _json.dumps({"mode": "manual"}).encode()
-    code, resp = _request(handler_cls, "POST", "/api/mode", body)
+def test_api_fan_mode_auto():
+    state = _make_api_state()
+    state.targets["pa3"].mode = "manual"
+    handler = _make_api_handler(state, "/api/fans/pa3/mode", method="POST")
+    code, data = _send_request(handler, body={"mode": "auto"})
     assert code == 200
-    assert resp["ok"] is True
-    assert resp["mode"] == "manual"
-    assert state.mode == "manual"
+    assert data["mode"] == "auto"
+    assert state.targets["pa3"].mode == "auto"
 
 
-def test_api_mode_set_auto():
-    """POST /api/mode with mode='auto' updates state."""
-    handler_cls, state = _make_api_server()
-    state.mode = "manual"
-    body = _json.dumps({"mode": "auto"}).encode()
-    code, resp = _request(handler_cls, "POST", "/api/mode", body)
-    assert code == 200
-    assert resp["ok"] is True
-    assert resp["mode"] == "auto"
-    assert state.mode == "auto"
-
-
-def test_api_mode_invalid():
-    """POST /api/mode with invalid mode returns 400."""
-    handler_cls, _ = _make_api_server()
-    body = _json.dumps({"mode": "turbo"}).encode()
-    code, resp = _request(handler_cls, "POST", "/api/mode", body)
+def test_api_fan_mode_invalid():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/pa3/mode", method="POST")
+    code, data = _send_request(handler, body={"mode": "bogus"})
     assert code == 400
-    assert "mode must be" in resp["error"]
+    assert "error" in data
 
 
-def test_api_mode_invalid_json():
-    """POST /api/mode with malformed JSON returns 400."""
-    handler_cls, _ = _make_api_server()
-    code, resp = _request(handler_cls, "POST", "/api/mode", b"not json")
-    assert code == 400
+def test_api_fan_mode_not_found():
+    state = _make_api_state()
+    handler = _make_api_handler(state, "/api/fans/nonexistent/mode", method="POST")
+    code, data = _send_request(handler, body={"mode": "auto"})
+    assert code == 404
+    assert "not found" in data["error"]
 
 
-def test_api_speed_auto_switches_to_manual():
-    """POST /api/speed automatically switches mode to manual."""
-    handler_cls, state = _make_api_server()
-    state.fd = 99
-    body = _json.dumps({"pct": 75}).encode()
-    with _patch("poweradjust3.os.write"):
-        code, resp = _request(handler_cls, "POST", "/api/speed", body)
-    assert code == 200
-    assert resp["mode"] == "manual"
-    assert state.mode == "manual"
-    assert state.manual_pct == 75.0
-
-
-# ─── Idle mode ───────────────────────────────────────────────────────────────
-
-def test_write_speed_bypass_min_zero():
-    """bypass_min=True allows writing 0% without clamping."""
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3.write_speed(99, 0.0, bypass_min=True)
-
-    report = mock_fd.call_args_list[0][0][1]
-    assert report[2] == 0  # 0% → raw 0
-
-
-def test_write_speed_bypass_min_25():
-    """bypass_min=True allows writing 25% without clamping to 47%."""
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3.write_speed(99, 25.0, bypass_min=True)
-
-    report = mock_fd.call_args_list[0][0][1]
-    assert report[2] == 64  # 25% → raw 64
-
-
-def test_write_speed_no_bypass_still_clamps():
-    """Without bypass_min, 0% is still clamped to 47%."""
-    mock_fd = MagicMock()
-    with patch("poweradjust3.os.write", side_effect=mock_fd):
-        poweradjust3.write_speed(99, 0.0)
-
-    report = mock_fd.call_args_list[0][0][1]
-    assert report[2] == 120  # 47% → raw 120
-
-
-def test_daemon_state_is_idle_default():
-    """DaemonState initializes with is_idle=False."""
-    state = poweradjust3.DaemonState()
-    assert state.is_idle is False
-
-
-def test_api_status_includes_is_idle():
-    """GET /api/status returns is_idle field."""
-    handler_cls, state = _make_api_server()
-    code, body = _request(handler_cls, "GET", "/api/status")
-    assert code == 200
-    assert body["is_idle"] is False
-
-
-def test_api_status_is_idle_true():
-    """GET /api/status reflects is_idle=True when set."""
-    handler_cls, state = _make_api_server()
-    state.is_idle = True
-    code, body = _request(handler_cls, "GET", "/api/status")
-    assert code == 200
-    assert body["is_idle"] is True
-
-
-def test_api_status_includes_gpu_utilization():
-    """GET /api/status returns gpu_utilization field."""
-    handler_cls, state = _make_api_server()
-    state.gpu_utilization = 42.0
-    code, body = _request(handler_cls, "GET", "/api/status")
-    assert code == 200
-    assert body["gpu_utilization"] == 42.0
-
+# ─── Idle detection ──────────────────────────────────────────────────────────
 
 def test_idle_constants():
-    """IDLE_UTIL_THRESHOLD and IDLE_TEMP_FLOOR are defined with expected values."""
     assert poweradjust3.IDLE_UTIL_THRESHOLD == 5
     assert poweradjust3.IDLE_TEMP_FLOOR == 45.0
+
+
+def test_fan_state_is_idle_default():
+    t = _make_target("pa3")
+    state = poweradjust3.DaemonState([t])
+    assert state.states["pa3"].is_idle is False
+
+
+def test_fan_state_idle_since_default():
+    t = _make_target("pa3")
+    state = poweradjust3.DaemonState([t])
+    assert state.states["pa3"].idle_since is None
+
+
+# ─── write_gpu_fan / read_gpu_fan ────────────────────────────────────────────
+
+def test_write_gpu_fan_calls_nvidia_smi():
+    with patch("poweradjust3.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout="")
+        poweradjust3.write_gpu_fan("0", 75)
+    mock_run.assert_called_once()
+    args = mock_run.call_args[0][0]
+    assert "nvidia-smi" in args
+    assert "--gpu-fan=75" in args
+
+
+def test_read_gpu_fan_parses_output():
+    fake_output = "75\n"
+    with patch("poweradjust3.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout=fake_output)
+        pct = poweradjust3.read_gpu_fan("0")
+    assert pct == 75.0
+
+
+def test_read_gpu_fan_na_returns_none():
+    fake_output = "[N/A]\n"
+    with patch("poweradjust3.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout=fake_output)
+        pct = poweradjust3.read_gpu_fan("0")
+    assert pct is None
+
+
+def test_read_gpu_fan_error_returns_none():
+    with patch("poweradjust3.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=1, stdout="")
+        pct = poweradjust3.read_gpu_fan("0")
+    assert pct is None
+
+
+# ─── Config file load/save ───────────────────────────────────────────────────
+
+def test_save_and_load_config_roundtrip(tmp_path):
+    targets = [
+        poweradjust3.FanTarget(
+            id="pa3", name="Poweradjust 3", source_gpu_id="0000:83:00.0",
+            output_type="hid", min_temp=30.0, max_temp=80.0,
+            min_pct=47.0, max_pct=100.0, idle_timeout=600,
+        ),
+        poweradjust3.FanTarget(
+            id="gpu1", name="GTX 1080 Ti", source_gpu_id="0000:05:00.0",
+            output_type="nvidia-smi", min_temp=35.0, max_temp=75.0,
+            min_pct=30.0, max_pct=100.0, idle_timeout=300,
+        ),
+    ]
+    path = str(tmp_path / "config.json")
+    poweradjust3.save_config(path, targets)
+    loaded = poweradjust3.load_config(path)
+    assert len(loaded) == 2
+    assert loaded[0].id == "pa3"
+    assert loaded[0].output_type == "hid"
+    assert loaded[0].min_pct == 47.0
+    assert loaded[1].id == "gpu1"
+    assert loaded[1].output_type == "nvidia-smi"
+    assert loaded[1].idle_timeout == 300
+
+
+def test_load_config_missing_fields_uses_defaults(tmp_path):
+    import json
+    path = str(tmp_path / "config.json")
+    data = {"fans": [{"id": "x", "source_gpu_id": "0"}]}
+    with open(path, "w") as f:
+        json.dump(data, f)
+    targets = poweradjust3.load_config(path)
+    assert len(targets) == 1
+    assert targets[0].name == "x"  # defaults to id
+    assert targets[0].output_type == "hid"
+    assert targets[0].min_temp == 30.0
+    assert targets[0].max_temp == 80.0
+
+
+def test_load_config_empty_fans(tmp_path):
+    import json
+    path = str(tmp_path / "config.json")
+    with open(path, "w") as f:
+        json.dump({"fans": []}, f)
+    targets = poweradjust3.load_config(path)
+    assert targets == []
+
+
+# ─── bypass_min ──────────────────────────────────────────────────────────────
+
+def test_write_fan_hid_bypass_min():
+    t = poweradjust3.FanTarget(
+        id="pa3", name="PA3", source_gpu_id="0", output_type="hid",
+        min_pct=47.0,
+    )
+    with patch("poweradjust3.write_speed") as mock_ws:
+        raw = poweradjust3._write_fan(t, 20.0, fd=3, bypass_min=True)
+    mock_ws.assert_called_once_with(3, 20.0, bypass_min=True)
+    assert raw == poweradjust3._pct_to_raw(20.0)
+
+
+def test_write_fan_hid_respects_min_by_default():
+    t = poweradjust3.FanTarget(
+        id="pa3", name="PA3", source_gpu_id="0", output_type="hid",
+        min_pct=47.0,
+    )
+    with patch("poweradjust3.write_speed") as mock_ws:
+        poweradjust3._write_fan(t, 20.0, fd=3)
+    # write_speed is called with bypass_min=False (default)
+    mock_ws.assert_called_once_with(3, 20.0, bypass_min=False)
+
+
+def test_write_fan_nvidia_smi_ignores_bypass_min():
+    t = poweradjust3.FanTarget(
+        id="gpu", name="GPU", source_gpu_id="0", output_type="nvidia-smi",
+    )
+    with patch("poweradjust3.write_gpu_fan") as mock_wf:
+        raw = poweradjust3._write_fan(t, 75.0, bypass_min=True)
+    mock_wf.assert_called_once_with("0", 75.0)
+    assert raw == 75
+
+
+def test_write_fan_unknown_type_raises():
+    t = poweradjust3.FanTarget(
+        id="x", name="X", source_gpu_id="0", output_type="pwm",
+    )
+    with pytest.raises(ValueError, match="Unknown output_type"):
+        poweradjust3._write_fan(t, 50.0)
+
+
+# ─── Multi-fan scenario ──────────────────────────────────────────────────────
+
+def test_daemon_state_multiple_targets():
+    t1 = poweradjust3.FanTarget(
+        id="pa3", name="PA3", source_gpu_id="0000:83:00.0",
+        output_type="hid", min_pct=47.0,
+    )
+    t2 = poweradjust3.FanTarget(
+        id="gpu1", name="1080Ti", source_gpu_id="0000:05:00.0",
+        output_type="nvidia-smi", min_pct=30.0,
+    )
+    state = poweradjust3.DaemonState([t1, t2])
+    assert set(state.targets.keys()) == {"pa3", "gpu1"}
+    assert set(state.states.keys()) == {"pa3", "gpu1"}
+    snap = state.snapshot()
+    assert "pa3" in snap["fans"]
+    assert "gpu1" in snap["fans"]
+    assert snap["fans"]["pa3"]["target"]["output_type"] == "hid"
+    assert snap["fans"]["gpu1"]["target"]["output_type"] == "nvidia-smi"
+
+
+def test_daemon_tick_independent_fans():
+    """Each fan target is controlled independently with its own curve."""
+    t1 = poweradjust3.FanTarget(
+        id="pa3", name="PA3", source_gpu_id="0000:83:00.0",
+        output_type="hid", min_temp=30.0, max_temp=80.0,
+        min_pct=47.0, max_pct=100.0,
+    )
+    t2 = poweradjust3.FanTarget(
+        id="gpu1", name="1080Ti", source_gpu_id="0000:05:00.0",
+        output_type="nvidia-smi", min_temp=35.0, max_temp=75.0,
+        min_pct=30.0, max_pct=100.0,
+    )
+    state = poweradjust3.DaemonState([t1, t2])
+    state.fd = 3
+    state.gpus = {
+        "0000:83:00.0": poweradjust3.GpuInfo(id="0000:83:00.0", name="Tesla P40", sources=["hwmon"]),
+        "0000:05:00.0": poweradjust3.GpuInfo(id="0000:05:00.0", name="GTX 1080 Ti", sources=["nvidia-smi"]),
+    }
+
+    # Same temp, different curves → different fan speeds
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=50.0), \
+         patch("poweradjust3.write_speed") as mock_ws, \
+         patch("poweradjust3.write_gpu_fan") as mock_wf:
+        poweradjust3._daemon_tick(state, t1)
+        poweradjust3._daemon_tick(state, t2)
+
+    # PA3: temp 60, range 30-80, pct 47-100 → 47 + (30/50)*53 = 78.8
+    pa3_pct = mock_ws.call_args[0][1]
+    assert abs(pa3_pct - 78.8) < 0.1
+
+    # GPU1: temp 60, range 35-75, pct 30-100 → 30 + (25/40)*70 = 73.75
+    gpu1_pct = mock_wf.call_args[0][1]
+    assert abs(gpu1_pct - 73.75) < 0.1
+
+
+def test_daemon_tick_manual_mode_independent():
+    """Setting one fan to manual doesn't affect the other."""
+    t1 = poweradjust3.FanTarget(
+        id="pa3", name="PA3", source_gpu_id="0000:83:00.0",
+        output_type="hid", min_pct=47.0,
+    )
+    t2 = poweradjust3.FanTarget(
+        id="gpu1", name="1080Ti", source_gpu_id="0000:05:00.0",
+        output_type="nvidia-smi", min_pct=30.0,
+    )
+    state = poweradjust3.DaemonState([t1, t2])
+    state.fd = 3
+    state.gpus = {
+        "0000:83:00.0": poweradjust3.GpuInfo(id="0000:83:00.0", name="Tesla P40", sources=["hwmon"]),
+        "0000:05:00.0": poweradjust3.GpuInfo(id="0000:05:00.0", name="GTX 1080 Ti", sources=["nvidia-smi"]),
+    }
+
+    # Set t1 to manual
+    t1.mode = "manual"
+    t1.manual_pct = 55.0
+    state.states["pa3"].mode = "manual"
+    state.states["pa3"].manual_pct = 55.0
+
+    with patch("poweradjust3.read_gpu_temp", return_value=60.0), \
+         patch("poweradjust3.read_gpu_utilization", return_value=50.0), \
+         patch("poweradjust3.write_speed") as mock_ws, \
+         patch("poweradjust3.write_gpu_fan") as mock_wf:
+        poweradjust3._daemon_tick(state, t1)
+        poweradjust3._daemon_tick(state, t2)
+
+    # t1 uses manual pct
+    assert mock_ws.call_args[0][1] == 55.0
+    # t2 still in auto mode, uses curve
+    assert mock_wf.call_args[0][1] != 55.0
