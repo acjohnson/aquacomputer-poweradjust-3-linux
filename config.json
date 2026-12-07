@@ -1,0 +1,32 @@
+{
+  "fans": [
+    {
+      "id": "pa3",
+      "name": "Poweradjust 3",
+      "source_gpu_id": "0000:83:00.0",
+      "output_type": "hid",
+      "min_temp": 30,
+      "max_temp": 80,
+      "min_pct": 47,
+      "max_pct": 100,
+      "idle_timeout": 600,
+      "idle_pct": 47,
+      "mode": "auto",
+      "manual_pct": 50
+    },
+    {
+      "id": "gtx1080ti",
+      "name": "GTX 1080 Ti",
+      "source_gpu_id": "0000:05:00.0",
+      "output_type": "nvidia-smi",
+      "min_temp": 30,
+      "max_temp": 80,
+      "min_pct": 20,
+      "max_pct": 100,
+      "idle_timeout": 600,
+      "idle_pct": 20,
+      "mode": "auto",
+      "manual_pct": 50
+    }
+  ]
+}

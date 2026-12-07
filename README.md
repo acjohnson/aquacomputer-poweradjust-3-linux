@@ -1,16 +1,18 @@
 # Poweradjust 3 — Linux Fan Controller
 
-Reverse-engineered control for the Aquacomputer Poweradjust 3 (USB HID) on Linux.
+Multi-fan GPU cooling controller for Linux. Manages the Aquacomputer Poweradjust 3
+(USB HID) and built-in GPU fans (via nvidia-smi) as independent, first-class targets.
 No Aquasuite required.
 
 ![PowerAdjust 3 UI](docs/screenshot.png)
 
 ## What it does
 
-- **Daemon** — enumerates all GPUs (hwmon + nvidia-smi), polls all temps, maps the selected GPU's temp to fan speed via a linear curve, with an HTTP API
-- **Idle mode** — drops fan to a configurable idle speed (default: min-pct) after sustained low GPU utilization (<5%) and cool temp (<45°C)
-- **Desktop UI** — live dual-axis graph, speed slider, tray icon, dark theme
+- **Multi-fan daemon** — each fan target has its own GPU source, fan curve, idle policy, and output (HID or nvidia-smi). All fans run independently in a single process.
+- **Idle mode** — per-fan: drops to a configurable idle speed after sustained low GPU utilization (<5%) and cool temp (<45°C)
+- **Desktop UI** — live dual-axis graph, per-fan speed sliders, fan selector, tray icon, dark theme
 - **CLI** — one-shot speed changes, config reads, status monitoring
+- **HTTP API** — per-fan endpoints for state, speed, and mode control
 
 ## Quick Start
 
@@ -24,10 +26,14 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c70", ATTRS{idProduct}=="f0bd", MODE="06
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 3. Run the daemon (maps 30–80 °C → 47–100% fan)
-python3 poweradjust3.py --daemon --gpu-id 0 --min-temp 30 --max-temp 80
+# 3. Edit the config file to match your GPUs and fan targets
+#    (see "Config File" section below)
+$EDITOR config.json
 
-# 4. Launch the UI (auto-installs PySide6 into .venv on first run)
+# 4. Run the daemon
+python3 poweradjust3.py --daemon --config config.json
+
+# 5. Launch the UI (auto-installs PySide6 into .venv on first run)
 make ui
 ```
 
@@ -36,26 +42,84 @@ Or install as a systemd service: `make install`
 ## CLI
 
 ```bash
-python3 poweradjust3.py --set-speed 75          # set fan to 75%
+python3 poweradjust3.py --set-speed 75          # set PA3 fan to 75%
 python3 poweradjust3.py --status                # read live status (RPM, temp)
-python3 poweradjust3.py --monitor 5             # poll every 5s
-python3 poweradjust3.py --read-config           # raw hex config dump
-python3 poweradjust3.py --device /dev/hidraw1 --set-speed 50
+python3 poweradjust3.py --daemon --config config.json   # run multi-fan daemon
 ```
 
 ### Daemon options
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--gpu-id` | `0` | Fan control target: GPU index or PCI bus ID (e.g. `0000:83:00.0`). All GPUs are polled; this selects which one drives the fan curve. |
+| `--config` | — | JSON config file with fan targets (see below) |
+| `--poll-interval` | `2.0` | Poll interval in seconds |
+| `--api-port` | `8765` | HTTP API port (0 = disable) |
+
+#### Backward-compat single-fan flags
+
+For a single HID fan without a config file:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--gpu-id` | — | GPU PCI bus ID to monitor (e.g. `0000:83:00.0`) |
 | `--min-temp` / `--max-temp` | `30` / `80` | Temp range mapped to fan range |
 | `--min-pct` / `--max-pct` | `25` / `100` | Fan % at min/max temp |
-| `--interval` | `5` | Poll interval (seconds) |
-| `--api-port` | `8765` | HTTP API port (0 = disable) |
-| `--mode` | `auto` | Start in `auto` or `manual` mode |
-| `--manual-pct` | `50` | Fixed speed in manual mode |
-| `--idle-timeout` | `600` | Seconds of low utilization (<5%) and cool temp (<45°C) before fan drops to idle speed (0 = disable) |
+| `--idle-timeout` | `600` | Seconds of low utilization (<5%) and cool temp (<45°C) before idle (0 = disable) |
 | `--idle-pct` | *(same as `--min-pct`)* | Fan % during idle mode |
+
+## Config File
+
+The daemon reads fan targets from a JSON file (`--config`). Each fan is fully independent:
+
+```json
+{
+  "fans": [
+    {
+      "id": "pa3",
+      "name": "Poweradjust 3",
+      "source_gpu_id": "0000:83:00.0",
+      "output_type": "hid",
+      "min_temp": 30,
+      "max_temp": 80,
+      "min_pct": 47,
+      "max_pct": 100,
+      "idle_timeout": 600,
+      "idle_pct": 47,
+      "mode": "auto",
+      "manual_pct": 50
+    },
+    {
+      "id": "gtx1080ti",
+      "name": "GTX 1080 Ti",
+      "source_gpu_id": "0000:05:00.0",
+      "output_type": "nvidia-smi",
+      "min_temp": 30,
+      "max_temp": 80,
+      "min_pct": 20,
+      "max_pct": 100,
+      "idle_timeout": 600,
+      "idle_pct": 20,
+      "mode": "auto",
+      "manual_pct": 50
+    }
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `id` | Unique identifier (used in API paths) |
+| `name` | Display name |
+| `source_gpu_id` | PCI bus ID of the GPU whose temp drives this fan |
+| `output_type` | `"hid"` (Poweradjust 3) or `"nvidia-smi"` (built-in GPU fan) |
+| `min_temp` / `max_temp` | Temp range (°C) mapped to fan range |
+| `min_pct` / `max_pct` | Fan % at min/max temp |
+| `idle_timeout` | Seconds of low utilization + cool temp before idle (0 = disable) |
+| `idle_pct` | Fan % during idle mode |
+| `mode` | `"auto"` or `"manual"` (initial mode) |
+| `manual_pct` | Fixed speed in manual mode |
+
+> **Note:** `nvidia-smi` fan control requires root or NVIDIA persistence mode.
 
 ## Desktop UI
 
@@ -63,8 +127,8 @@ PySide6 + PyQtGraph app that connects to the daemon's HTTP API.
 
 ![Manual mode](docs/screenshot_manual.png)
 
-**Features:** live graph (2–15 min window), fan speed slider, manual/auto toggle,
-tray icon with live tooltip, configurable poll interval, dark theme.
+**Features:** live graph (2–15 min window), per-fan speed sliders, fan selector,
+manual/auto toggle per fan, tray icon with live tooltip, configurable poll interval, dark theme.
 
 ```bash
 make ui          # normal window
@@ -80,14 +144,26 @@ Available when the daemon runs with `--api-port` (default 8765):
 
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
-| `GET` | `/api/health` | — | `{"ok": true}` |
-| `GET` | `/api/status` | — | `gpu_temp`, `gpu_temps`, `gpu_names`, `gpu_id`, `all_gpu_ids`, `fan_pct`, `fan_raw`, `mode`, `last_update`, `is_idle`, `gpu_utilization` |
-| `POST` | `/api/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
-| `POST` | `/api/mode` | `{"mode": "auto"}` | Switch mode |
-| `POST` | `/api/gpu` | `{"gpu_id": "0000:05:00.0"}` | Change fan control target GPU |
+| `GET` | `/api/status` | — | Full daemon state: all fans, targets, GPU info |
+| `GET` | `/api/fans` | — | List of fan IDs and names |
+| `GET` | `/api/fans/{id}/state` | — | Per-fan state: temp, fan %, mode, idle, utilization |
+| `POST` | `/api/fans/{id}/speed` | `{"pct": 75}` | Set speed (auto-switches to manual) |
+| `POST` | `/api/fans/{id}/mode` | `{"mode": "auto"}` | Switch mode |
 
 ```bash
-curl -X POST http://127.0.0.1:8765/api/speed -H 'Content-Type: application/json' -d '{"pct": 75}'
+# Get all fans
+curl http://127.0.0.1:8765/api/fans
+
+# Get PA3 fan state
+curl http://127.0.0.1:8765/api/fans/pa3/state
+
+# Set GTX 1080 Ti fan to 75%
+curl -X POST http://127.0.0.1:8765/api/fans/gtx1080ti/speed \
+  -H 'Content-Type: application/json' -d '{"pct": 75}'
+
+# Switch PA3 back to auto mode
+curl -X POST http://127.0.0.1:8765/api/fans/pa3/mode \
+  -H 'Content-Type: application/json' -d '{"mode": "auto"}'
 ```
 
 ## Protocol (TL;DR)
@@ -103,6 +179,7 @@ captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 |------|---------|
 | `poweradjust3.py` | CLI + daemon + HTTP API |
 | `poweradjust3-ui.py` | Desktop UI |
+| `config.json` | Fan target configuration |
 | `poweradjust3.service` | systemd unit |
 | `poweradjust3.desktop` | Desktop launcher |
 | `extract_hid.py` | Dev tool: extract HID packets from .pcapng |
@@ -111,4 +188,4 @@ captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 
 - Status reads (`--status`) timeout when the device is idle (no periodic input reports)
 - Only the speed setpoint is writable; full config (curves, modes) not yet supported
-- Single fan per device
+- `nvidia-smi` fan control requires root or NVIDIA persistence mode
