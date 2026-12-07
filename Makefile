@@ -6,7 +6,7 @@ PYTEST   := uv run --with pytest pytest
 VENV     := .venv
 VENV_PY  := $(VENV)/bin/python
 
-.PHONY: install uninstall test run status logs clean ui ui-tray ui-deps install-ui
+.PHONY: install uninstall test run status logs clean ui ui-tray ui-deps install-ui init-config
 
 install: ## Install and start the systemd daemon
 	sudo cp $(SVC_SRC) $(SVC_DST)
@@ -31,6 +31,9 @@ status: ## Show daemon service status
 
 logs: ## Tail daemon logs
 	journalctl -u $(SVC_NAME) -f
+
+init-config: ## Auto-detect hardware and generate a starter config.json
+	$(VENV_PY) poweradjust3.py --init-config
 
 ui-deps: ## Create .venv and install all dependencies (idempotent)
 	@test -x $(VENV_PY) || uv venv $(VENV)

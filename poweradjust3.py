@@ -712,6 +712,114 @@ def start_api_server(state: DaemonState, port: int = 8765) -> threading.Thread:
     return t
 
 
+# ─── Config auto-generation ──────────────────────────────────────────────────
+def _detect_pa3_hid() -> str | None:
+    """Detect the Poweradjust 3 HID device. Returns /dev/hidrawN path or None."""
+    hidraw_base = Path("/sys/class/hidraw")
+    if not hidraw_base.exists():
+        return None
+    for hidraw in sorted(hidraw_base.iterdir()):
+        try:
+            device_path = (hidraw / "device").resolve()
+            parent = device_path
+            for _ in range(5):
+                if (parent / "idVendor").exists():
+                    vendor = (parent / "idVendor").read_text().strip()
+                    product = (parent / "idProduct").read_text().strip()
+                    if vendor == "0c70" and product == "f0bd":
+                        return f"/dev/{hidraw.name}"
+                    break
+                parent = parent.parent
+        except OSError:
+            continue
+    return None
+
+
+def _detect_gpus_with_fans() -> list[dict]:
+    """Detect NVIDIA GPUs with controllable fans via NVML."""
+    if pynvml is None:
+        return []
+    try:
+        pynvml.nvmlInit()
+    except Exception:
+        return []
+    gpus = []
+    try:
+        count = pynvml.nvmlDeviceGetCount()
+        for i in range(count):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+            pci = pynvml.nvmlDeviceGetPciInfo(handle)
+            pci_id = _normalize_pci_id(pci.busId)
+            name = pynvml.nvmlDeviceGetName(handle)
+            fan_count = pynvml.nvmlDeviceGetNumFans(handle)
+            if fan_count > 0:
+                gpus.append({"id": pci_id, "name": name})
+    except Exception:
+        pass
+    finally:
+        pynvml.nvmlShutdown()
+    return gpus
+
+
+def init_config(output_path: str = "config.json") -> None:
+    """Auto-detect hardware and write a starter config file."""
+    fans = []
+
+    # Detect Poweradjust 3
+    pa3_path = _detect_pa3_hid()
+    if pa3_path:
+        fans.append({
+            "id": "pa3",
+            "name": "Poweradjust 3",
+            "source_gpu_id": None,  # user must set this
+            "output_type": "hid",
+            "min_temp": 30,
+            "max_temp": 80,
+            "min_pct": 47,
+            "max_pct": 100,
+            "idle_timeout": 600,
+            "idle_pct": 47,
+            "mode": "auto",
+            "manual_pct": 50,
+        })
+        print(f"  [detected] Poweradjust 3 at {pa3_path}")
+    else:
+        print("  [not found] Poweradjust 3 (USB HID 0c70:f0bd)")
+
+    # Detect NVIDIA GPUs with fans
+    gpus = _detect_gpus_with_fans()
+    for gpu in gpus:
+        # Generate a short ID from the GPU name (lowercase, no spaces)
+        gpu_id = gpu["name"].lower().replace(" ", "").replace("(", "").replace(")", "")
+        fans.append({
+            "id": gpu_id,
+            "name": gpu["name"],
+            "source_gpu_id": gpu["id"],
+            "output_type": "nvidia-smi",
+            "min_temp": 30,
+            "max_temp": 80,
+            "min_pct": 20,
+            "max_pct": 100,
+            "idle_timeout": 600,
+            "idle_pct": 20,
+            "mode": "auto",
+            "manual_pct": 50,
+        })
+        print(f"  [detected] {gpu['name']} ({gpu['id']}) — {gpu_id}")
+
+    if not fans:
+        print("Error: no fan targets detected. Connect a Poweradjust 3 and/or ensure NVIDIA GPUs are present.", file=sys.stderr)
+        sys.exit(1)
+
+    config = {"fans": fans}
+    with open(output_path, "w") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+
+    print(f"\n  Wrote {output_path} with {len(fans)} fan target(s).")
+    print("  Edit the file to set source_gpu_id for the PA3 and adjust temp/pct values to taste.")
+
+
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -743,9 +851,16 @@ def main() -> None:
                         help="Idle timeout in seconds (default: 600)")
     parser.add_argument("--idle-pct", type=float, default=None,
                         help="Fan %% when idle (default: min-pct)")
+    parser.add_argument("--init-config", type=str, nargs="?", const="config.json",
+                        metavar="FILE",
+                        help="Auto-detect hardware and write a starter config file (default: config.json)")
     args = parser.parse_args()
 
     # One-shot commands
+    if args.init_config is not None:
+        init_config(args.init_config)
+        return
+
     if args.set_speed is not None:
         fd = open_device("/dev/hidraw0")
         write_speed(fd, args.set_speed)

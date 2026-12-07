@@ -10,7 +10,7 @@ No Aquasuite required.
 
 - **Multi-fan daemon** — each fan target has its own GPU source, fan curve, idle policy, and output (HID or NVML). All fans run independently in a single process.
 - **Idle mode** — per-fan: drops to a configurable idle speed after sustained low GPU utilization (<5%) and cool temp (<45°C)
-- **Desktop UI** — live dual-axis graph, per-fan speed sliders, fan selector, tray icon, dark theme
+- **Desktop UI** — per-fan dual-axis graphs, fan selector, speed slider and manual/auto toggle for the selected fan, tray icon, dark theme
 - **CLI** — one-shot speed changes, config reads, status monitoring
 - **HTTP API** — per-fan endpoints for state, speed, and mode control
 
@@ -26,8 +26,9 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c70", ATTRS{idProduct}=="f0bd", MODE="06
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 3. Edit the config file to match your GPUs and fan targets
-#    (see "Config File" section below)
+# 3. Generate a starter config (auto-detects PA3 + NVIDIA GPUs with fans)
+make init-config
+#    Then edit config.json to set source_gpu_id and tune temps/pcts
 $EDITOR config.json
 
 # 4. Run the daemon
@@ -42,8 +43,9 @@ Or install as a systemd service: `make install`
 ## CLI
 
 ```bash
+python3 poweradjust3.py --init-config           # auto-detect hardware, write config.json
 python3 poweradjust3.py --set-speed 75          # set PA3 fan to 75%
-python3 poweradjust3.py --status                # read live status (RPM, temp)
+python3 poweradjust3.py --status                # read live status (temp, fan %, mode)
 python3 poweradjust3.py --daemon --config config.json   # run multi-fan daemon
 ```
 
@@ -69,7 +71,8 @@ For a single HID fan without a config file:
 
 ## Config File
 
-The daemon reads fan targets from a JSON file (`--config`). Each fan is fully independent:
+The daemon reads fan targets from a JSON file (`--config`). Each fan is fully independent.
+Run `make init-config` (or `python3 poweradjust3.py --init-config`) to auto-detect your hardware and generate a starter file.
 
 ```json
 {
@@ -121,14 +124,19 @@ The daemon reads fan targets from a JSON file (`--config`). Each fan is fully in
 
 > **Note:** NVML fan control requires root (the daemon service runs as root).
 
+### Temperature sources
+
+GPU temperatures are read from hwmon (`/sys/class/hwmon/`) when available, falling back to `nvidia-smi` if the GPU doesn't expose a hwmon interface. Both sources are auto-detected at startup; no configuration needed.
+
 ## Desktop UI
 
 PySide6 + PyQtGraph app that connects to the daemon's HTTP API.
 
 ![Manual mode](docs/screenshot_manual.png)
 
-**Features:** live graph (2–15 min window), per-fan speed sliders, fan selector,
-manual/auto toggle per fan, tray icon with live tooltip, configurable poll interval, dark theme.
+**Features:** per-fan dual-axis graphs (1/5/15/30 min window), fan selector,
+speed slider and manual/auto toggle for the selected fan, tray icon with live tooltip,
+configurable poll interval, dark theme.
 
 ```bash
 make ui          # normal window
@@ -182,10 +190,14 @@ captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 | `config.json` | Fan target configuration |
 | `poweradjust3.service` | systemd unit |
 | `poweradjust3.desktop` | Desktop launcher |
+| `Makefile` | Build/install targets (`make ui`, `make install`, etc.) |
 | `extract_hid.py` | Dev tool: extract HID packets from .pcapng |
+| `analyze_pcapng.py` | Dev tool: analyze USBPcap captures |
+| `take_screenshot.py` | Dev tool: render UI offscreen for docs |
+| `test_poweradjust3.py` | Test suite |
 
 ## Limitations
 
-- Status reads (`--status`) timeout when the device is idle (no periodic input reports)
+- Direct HID status reads (`--status` without daemon) timeout when the device is idle (no periodic input reports)
 - Only the speed setpoint is writable; full config (curves, modes) not yet supported
 - NVML fan control requires root (the daemon service runs as root)
