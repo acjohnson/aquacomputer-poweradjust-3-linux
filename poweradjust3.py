@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, asdict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -380,6 +381,7 @@ class FanState:
     idle_since: float | None = None
     last_raw: int | None = None
     gpu_utilization: float | None = None
+    fan_control_supported: bool = True
 
 
 # ─── Config file ─────────────────────────────────────────────────────────────
@@ -479,11 +481,9 @@ class DaemonState:
 
 
 # ─── Daemon loop ─────────────────────────────────────────────────────────────
-def run_daemon(targets: list[FanTarget], poll_interval: float = 2.0) -> None:
+def run_daemon(state: DaemonState, poll_interval: float = 2.0) -> None:
     """Main daemon loop: poll temps, compute fan speeds, write outputs."""
-    state = DaemonState(targets)
-    gpus = enumerate_gpus()
-    state.gpus = {g.id: g for g in gpus}
+    targets = list(state.targets.values())
 
     # Open HID device if any target uses it
     hid_targets = [t for t in targets if t.output_type == "hid"]
@@ -549,20 +549,30 @@ def _daemon_tick(state: DaemonState, target: FanTarget) -> None:
         pct = _map_temp_to_pct(temp, target.min_temp, target.max_temp,
                                target.min_pct, target.max_pct)
 
-    # Write fan
-    try:
-        raw = _write_fan(target, pct, state.fd)
-        fan_state.fan_pct = pct
-        if raw != fan_state.last_raw:
-            if fan_state.last_raw is None:
-                _log("info", f"[{target.id}] fan set to {pct:.0f}% (raw {raw})")
-            elif raw > fan_state.last_raw:
-                _log("info", f"[{target.id}] fan speed UP   {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+    # Write fan (or read actual speed if control is unsupported)
+    if not fan_state.fan_control_supported:
+        actual = read_gpu_fan(_normalize_pci_id(target.source_gpu_id))
+        if actual is not None:
+            fan_state.fan_pct = actual
+    else:
+        try:
+            raw = _write_fan(target, pct, state.fd)
+            fan_state.fan_pct = pct
+            if raw != fan_state.last_raw:
+                if fan_state.last_raw is None:
+                    _log("info", f"[{target.id}] fan set to {pct:.0f}% (raw {raw})")
+                elif raw > fan_state.last_raw:
+                    _log("info", f"[{target.id}] fan speed UP   {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+                else:
+                    _log("info", f"[{target.id}] fan speed DOWN {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
+            fan_state.last_raw = raw
+        except (RuntimeError, ValueError) as e:
+            if target.output_type == "nvidia-smi":
+                fan_state.fan_control_supported = False
+                _log("warn", f"[{target.id}] fan control not supported ({e}); "
+                             f"switching to monitor-only mode")
             else:
-                _log("info", f"[{target.id}] fan speed DOWN {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
-        fan_state.last_raw = raw
-    except (RuntimeError, ValueError) as e:
-        _log("warn", f"[{target.id}] fan write failed: {e}")
+                _log("warn", f"[{target.id}] fan write failed: {e}")
 
     state.states[target.id] = fan_state
 
@@ -694,6 +704,23 @@ def main() -> None:
         return
 
     if args.status:
+        # Try HTTP API first (daemon running), fall back to direct HID
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8765/api/status", timeout=2) as resp:
+                data = json.loads(resp.read())
+            for fan_id, fan in data.get("fans", {}).items():
+                target = fan["target"]
+                state = fan["state"]
+                print(f"  {target['name']} ({fan_id}):")
+                print(f"    GPU Temp:  {state['gpu_temp']:.1f} °C")
+                print(f"    Fan:       {state['fan_pct']:.0f}%")
+                print(f"    Mode:      {state['mode']}")
+                if state.get("is_idle"):
+                    print(f"    Idle:      yes (since {state['idle_since']})")
+            return
+        except (urllib.error.URLError, ConnectionRefusedError, OSError):
+            pass
+        # Direct HID access (daemon not running)
         fd = open_device("/dev/hidraw0")
         show_status(fd)
         os.close(fd)
@@ -725,7 +752,7 @@ def main() -> None:
         gpus = enumerate_gpus()
         state.gpus = {g.id: g for g in gpus}
         start_api_server(state, args.api_port)
-        run_daemon(targets, args.poll_interval)
+        run_daemon(state, args.poll_interval)
         return
 
     parser.print_help()
