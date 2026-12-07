@@ -4,7 +4,7 @@ Multi-fan GPU cooling controller for Linux. Manages the Aquacomputer Poweradjust
 (USB HID) and built-in GPU fans (via NVML / nvidia-ml-py) as independent, first-class targets.
 No Aquasuite required.
 
-![PowerAdjust 3 UI](docs/screenshot.png)
+![Poweradjust 3 UI](docs/screenshot.png)
 
 ## What it does
 

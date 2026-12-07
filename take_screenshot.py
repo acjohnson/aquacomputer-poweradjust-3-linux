@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the PowerAdjust3 UI offscreen with simulated data and save a PNG."""
+"""Render the Poweradjust3 UI offscreen with simulated data and save a PNG."""
 import os
 import sys
 import math
@@ -23,12 +23,12 @@ _spec = importlib.util.spec_from_file_location(
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 
-PowerAdjustUI = _mod.PowerAdjustUI
+PoweradjustUI = _mod.PoweradjustUI
 DARK_QSS = _mod.DARK_QSS
 MAX_POINTS = _mod.MAX_POINTS
 
 
-def inject_data(window: PowerAdjustUI, n_points: int = 120):
+def inject_data(window: PoweradjustUI, n_points: int = 120):
     """Populate the graph with a realistic GPU temp / fan speed curve."""
     random.seed(42)
     now = datetime.now()
@@ -74,12 +74,12 @@ def inject_data(window: PowerAdjustUI, n_points: int = 120):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("PowerAdjust3")
+    app.setApplicationName("Poweradjust3")
     app.setStyleSheet(DARK_QSS)
     pg.setConfigOption("background", "#0d1117")
     pg.setConfigOption("foreground", "#e6edf3")
 
-    window = PowerAdjustUI()
+    window = PoweradjustUI()
     window.resize(800, 580)
     window.show()
 

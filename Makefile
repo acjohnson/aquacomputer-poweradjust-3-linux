@@ -45,7 +45,7 @@ ui-tray: ui-deps ## Launch the desktop UI minimized to system tray
 install-ui: ## Install desktop launcher entry (user-local)
 	install -Dm644 poweradjust3.desktop $(HOME)/.local/share/applications/poweradjust3.desktop
 	install -Dm644 icon.svg $(HOME)/.local/share/icons/hicolor/scalable/apps/poweradjust3.svg
-	@echo "  Launcher entry installed. Look for 'PowerAdjust 3' in your app menu."
+	@echo "  Launcher entry installed. Look for 'Poweradjust 3' in your app menu."
 
 clean: ## Remove Python cache
 	rm -rf __pycache__ .pytest_cache

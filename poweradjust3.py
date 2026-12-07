@@ -684,6 +684,7 @@ class _APIHandler(BaseHTTPRequestHandler):
                     target.manual_pct = float(pct)
                     self.daemon_state.states[fan_id].mode = "manual"
                     self.daemon_state.states[fan_id].manual_pct = float(pct)
+                    _log("info", f"Manual override: {fan_id} speed set to {pct:.0f}%")
                     self._json({"ok": True, "fan": fan_id, "pct": pct})
                 elif action == "mode":
                     mode = body.get("mode")
@@ -692,6 +693,7 @@ class _APIHandler(BaseHTTPRequestHandler):
                         return
                     target.mode = mode
                     self.daemon_state.states[fan_id].mode = mode
+                    _log("info", f"Mode change: {fan_id} set to {mode}")
                     self._json({"ok": True, "fan": fan_id, "mode": mode})
                 else:
                     self._json({"error": "not found"}, 404)

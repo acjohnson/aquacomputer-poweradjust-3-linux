@@ -236,7 +236,7 @@ class DaemonPoller(QThread):
 
 
 # ─── Main window ─────────────────────────────────────────────────────────────
-class PowerAdjustUI(QMainWindow):
+class PoweradjustUI(QMainWindow):
     def __init__(self, start_in_tray: bool = False):
         super().__init__()
         self.setWindowTitle("Poweradjust 3")
@@ -244,7 +244,7 @@ class PowerAdjustUI(QMainWindow):
         self.setMinimumSize(720, 560)
         self.resize(860, 620)
 
-        self.settings = QSettings("Aquacomputer", "PowerAdjust3")
+        self.settings = QSettings("Aquacomputer", "Poweradjust3")
         self._daemon_connected = False
         self._last_speed_set = 0.0
         self._nam = QNetworkAccessManager(self)
@@ -646,18 +646,37 @@ class PowerAdjustUI(QMainWindow):
             graph.getAxis("left").setPen(pg.mkPen("#888"))
             graph.setTitle(f"  {name}", color="#ccc")
             graph.setYRange(0, 100)
+
+            # Custom time axis: show HH:MM:SS instead of raw epoch
+            time_axis = pg.DateAxisItem(orientation="bottom")
+            time_axis.setPen(pg.mkPen("#888"))
+            graph.setAxisItems({"bottom": time_axis})
+
             self._graph_layout.addWidget(graph)
             self._fan_graphs[fid] = graph
 
-            # Temp curve (solid, left axis)
-            pen = pg.mkPen(color, width=2)
-            curve = graph.plot(pen=pen, name=f"{name} temp")
+            # Legend must exist before plot() for auto-population
+            legend = graph.addLegend(offset=(8, 8))
+            legend.setPen(pg.mkPen("#888"))
+            legend.setBrush(pg.mkBrush("#161b22"))
+
+            # Temp curve (solid green, left axis)
+            temp_pen = pg.mkPen("#69db7c", width=2)
+            curve = graph.plot(pen=temp_pen, name="Temp")
             self._fan_curves[fid] = curve
 
-            # Speed curve (dashed, right axis)
-            speed_pen = pg.mkPen(color, width=2, style=Qt.DashLine)
-            speed_curve = graph.plot(pen=speed_pen, name=f"{name} speed")
+            # Speed curve (dashed yellow, right axis)
+            speed_pen = pg.mkPen("#ffd43b", width=2, style=Qt.DashLine)
+            speed_curve = graph.plot(pen=speed_pen, name="Speed")
             self._fan_speed_curves[fid] = speed_curve
+
+            # Color the legend text to match the curves
+            temp_label = legend.getLabel("Temp")
+            if temp_label:
+                temp_label.setColor("#69db7c")
+            speed_label = legend.getLabel("Speed")
+            if speed_label:
+                speed_label.setColor("#ffd43b")
 
         # Select first fan by default
         if self._fan_ids:
@@ -809,10 +828,11 @@ def main():
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
-    app.setApplicationName("PowerAdjust3")
+    app.setApplicationName("Poweradjust3")
+    app.setDesktopFileName("poweradjust3")
     app.setStyleSheet(DARK_QSS)
 
-    window = PowerAdjustUI(start_in_tray=args.tray)
+    window = PoweradjustUI(start_in_tray=args.tray)
     if args.tray:
         window.hide()
     else:
