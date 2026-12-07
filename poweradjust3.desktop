@@ -7,3 +7,4 @@ Icon=poweradjust3
 Terminal=false
 Categories=System;HardwareSettings;
 Keywords=fan;temperature;gpu;aquacomputer;
+StartupWMClass=Poweradjust3
