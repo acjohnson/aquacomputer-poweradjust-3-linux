@@ -2,8 +2,9 @@
 """
 Poweradjust 3 — Desktop UI (PySide6 + PyQtGraph).
 
-Connects to the running daemon via its HTTP API (127.0.0.1:8765) to display
-real-time GPU temperature and fan speed, and to control fan speed via slider.
+Multi-fan control panel. Connects to the running daemon via its HTTP API
+(127.0.0.1:8765) to display real-time GPU temperatures and fan speeds for
+all configured fan targets, and to control each fan independently.
 
 Usage:
     python3 poweradjust3-ui.py            # normal window
@@ -45,23 +46,17 @@ API_HOST = "127.0.0.1"
 API_PORT = 8765
 POLL_INTERVAL_MS = 1500
 GRAPH_WINDOW = timedelta(minutes=5)
-MAX_POINTS = 900  # 15 min at 1s intervals (worst case for graph window)
+MAX_POINTS = 900
 
-MIN_FAN_PCT = 47
-MAX_FAN_PCT = 100
-
-# Color palette for GPU temp curves (cycled if more GPUs)
-GPU_COLORS = ["#00d4aa", "#58a6ff", "#bc8cff", "#f778ba", "#ffd43b", "#69db7c"]
+FAN_COLORS = ["#00d4aa", "#58a6ff", "#bc8cff", "#f778ba", "#ffd43b", "#69db7c"]
 
 
 def _load_icon() -> QIcon:
-    """Load icon from the script directory (SVG preferred), falling back to programmatic."""
     base = os.path.dirname(os.path.abspath(__file__))
     for name in ("icon.svg", "icon.png"):
         path = os.path.join(base, name)
         if os.path.exists(path):
             return QIcon(path)
-    # Fallback: draw a simple fan icon
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
@@ -78,6 +73,7 @@ def _load_icon() -> QIcon:
         painter.restore()
     painter.end()
     return QIcon(pix)
+
 
 # ─── Dark theme QSS ──────────────────────────────────────────────────────────
 DARK_QSS = """
@@ -106,16 +102,6 @@ QGroupBox::title {
 
 QLabel {
     background: transparent;
-}
-
-QLabel#tempValue, QLabel#fanValue {
-    font-size: 28px;
-    font-weight: bold;
-    color: #00d4aa;
-}
-
-QLabel#fanValue {
-    color: #ff9f43;
 }
 
 QLabel#statusLabel {
@@ -194,23 +180,23 @@ QCheckBox::indicator:hover {
     border-color: #00ffcc;
 }
 
-QFrame#gpuCard {
+QFrame#fanCard {
     background-color: #161b22;
     border: 2px solid #21262d;
     border-radius: 8px;
     padding: 8px;
 }
 
-QFrame#gpuCard[selected="true"] {
+QFrame#fanCard[selected="true"] {
     border-color: #00d4aa;
     background-color: #0d2624;
 }
 
-QFrame#gpuCard:hover {
+QFrame#fanCard:hover {
     border-color: #30363d;
 }
 
-QFrame#gpuCard[selected="true"]:hover {
+QFrame#fanCard[selected="true"]:hover {
     border-color: #00ffcc;
 }
 """
@@ -255,29 +241,32 @@ class PowerAdjustUI(QMainWindow):
         super().__init__()
         self.setWindowTitle("Poweradjust 3")
         self.setWindowIcon(self._make_icon())
-        self.setMinimumSize(720, 520)
-        self.resize(800, 580)
+        self.setMinimumSize(720, 560)
+        self.resize(860, 620)
 
         self.settings = QSettings("Aquacomputer", "PowerAdjust3")
         self._daemon_connected = False
         self._last_speed_set = 0.0
         self._nam = QNetworkAccessManager(self)
 
-        # Data buffers for the graph
+        # Per-fan data buffers for the graph
         self.timestamps: deque[datetime] = deque(maxlen=MAX_POINTS)
-        self.temps: deque[float] = deque(maxlen=MAX_POINTS)
-        self.fan_pcts: deque[float] = deque(maxlen=MAX_POINTS)
+        self._fan_temps: dict[str, deque] = {}
+        self._fan_speeds: dict[str, deque] = {}
 
-        # Multi-GPU state
-        self._gpu_ids: list[str] = []
-        self._gpu_names: dict[str, str] = {}
-        self._gpu_curves: dict[str, object] = {}
-        self._gpu_temp_history: dict[str, deque] = {}
-        self._gpu_cards: dict[str, QFrame] = {}
-        self._gpu_temp_labels: dict[str, QLabel] = {}
-        self._gpu_buttons: dict[str, QRadioButton] = {}
-        self._gpu_button_group: QButtonGroup | None = None
-        self._selected_gpu_id: str = ""
+        # Fan selector state
+        self._fan_ids: list[str] = []
+        self._fan_names: dict[str, str] = {}
+        self._fan_targets: dict[str, dict] = {}
+        self._fan_curves: dict[str, object] = {}
+        self._fan_speed_curves: dict[str, object] = {}
+        self._fan_cards: dict[str, QFrame] = {}
+        self._fan_temp_labels: dict[str, QLabel] = {}
+        self._fan_pct_labels: dict[str, QLabel] = {}
+        self._fan_mode_labels: dict[str, QLabel] = {}
+        self._fan_buttons: dict[str, QRadioButton] = {}
+        self._fan_button_group: QButtonGroup | None = None
+        self._selected_fan_id: str = ""
 
         self._build_ui()
         self._build_menubar()
@@ -290,7 +279,6 @@ class PowerAdjustUI(QMainWindow):
         self.poller.error_occurred.connect(self._on_poll_error)
         self.poller.start()
 
-
     # ── UI construction ─────────────────────────────────────────────────────
     def _build_ui(self):
         central = QWidget()
@@ -299,40 +287,14 @@ class PowerAdjustUI(QMainWindow):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # ── Readings panel ──
-        readings = QGroupBox("Live Readings")
-        rlayout = QGridLayout(readings)
-        rlayout.setSpacing(8)
-
-        self.temp_label = QLabel("--")
-        self.temp_label.setObjectName("tempValue")
-        self.temp_unit = QLabel("°C GPU")
-        self.temp_unit.setStyleSheet("color: #8b949e; font-size: 12px;")
-
-        self.fan_label = QLabel("--")
-        self.fan_label.setObjectName("fanValue")
-        self.fan_unit = QLabel("% fan")
-        self.fan_unit.setStyleSheet("color: #8b949e; font-size: 12px;")
-
-        self.status_label = QLabel("Connecting to daemon...")
-        self.status_label.setObjectName("statusLabel")
-
-        rlayout.addWidget(self.temp_label, 0, 0)
-        rlayout.addWidget(self.temp_unit, 0, 1)
-        rlayout.addWidget(self.fan_label, 1, 0)
-        rlayout.addWidget(self.fan_unit, 1, 1)
-        rlayout.addWidget(self.status_label, 2, 0, 1, 2)
-
-        layout.addWidget(readings)
-
-        # ── GPU selector ──
-        self.gpu_selector = QGroupBox("GPU")
-        self._gpu_layout = QHBoxLayout(self.gpu_selector)
-        self._gpu_layout.setSpacing(10)
-        self._gpu_layout.setContentsMargins(8, 4, 8, 4)
-        self._gpu_button_group = QButtonGroup(self)
-        self._gpu_button_group.setExclusive(True)
-        layout.addWidget(self.gpu_selector)
+        # ── Fan selector ──
+        self.fan_selector = QGroupBox("Fans")
+        self._fan_layout = QHBoxLayout(self.fan_selector)
+        self._fan_layout.setSpacing(10)
+        self._fan_layout.setContentsMargins(8, 4, 8, 4)
+        self._fan_button_group = QButtonGroup(self)
+        self._fan_button_group.setExclusive(True)
+        layout.addWidget(self.fan_selector)
 
         # ── Graph ──
         self.graph = pg.PlotWidget()
@@ -340,200 +302,190 @@ class PowerAdjustUI(QMainWindow):
         self.graph.setLabel("left", "GPU Temp (°C)", color="#00d4aa")
         self.graph.setLabel("right", "Fan Speed (%)", color="#ff9f43")
         self.graph.showGrid(x=True, y=True, alpha=0.15)
-
-        # Use DateAxisItem for human-readable time on x-axis
         self.graph.setAxisItems({"bottom": pg.DateAxisItem(orientation="bottom")})
         self.graph.getAxis("bottom").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
         self.graph.getAxis("left").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
         self.graph.getAxis("right").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
-
-        # Left axis: temperature
         self.graph.setYRange(20, 100)
-        self.graph.setLabel("left", "GPU Temp (°C)", color="#00d4aa")
-
-        # Right axis: fan speed (secondary)
-        self.fan_curve = self.graph.plot(
-            pen=pg.mkPen(color="#ff9f43", width=2),
-            name="Fan Speed",
-        )
-        self.graph.addLegend(offset=(10, 10), labelSize=11)
-
-        # Enable right axis
+        self.graph.getAxis("left").setPen(pg.mkPen("#00d4aa"))
         self.graph.showAxis("right")
         self.graph.getAxis("right").setStyle(showValues=True)
         self.graph.getAxis("right").setPen(pg.mkPen("#ff9f43"))
-        self.graph.getAxis("left").setPen(pg.mkPen("#00d4aa"))
-
+        self.graph.addLegend(offset=(10, 10), labelSize=11)
         layout.addWidget(self.graph, stretch=1)
 
-        # ── Fan speed control ──
+        # ── Fan speed control (per selected fan) ──
         control = QGroupBox("Fan Speed Control")
         clayout = QHBoxLayout(control)
         clayout.setSpacing(12)
 
+        self._control_fan_label = QLabel("")
+        self._control_fan_label.setStyleSheet(
+            "font-weight: bold; font-size: 13px; color: #8b949e;"
+        )
+        self._control_fan_label.setMinimumWidth(100)
+
         self.mode_toggle = QCheckBox("Manual")
-        self.mode_toggle.setToolTip("Enable manual mode to set a fixed fan speed.\nDisable to let the daemon control speed based on GPU temperature.")
+        self.mode_toggle.setToolTip(
+            "Enable manual mode to set a fixed fan speed.\n"
+            "Disable to let the daemon control speed based on GPU temperature."
+        )
         self.mode_toggle.setChecked(False)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(MIN_FAN_PCT, MAX_FAN_PCT)
-        self.slider.setValue(MIN_FAN_PCT)
+        self.slider.setRange(0, 100)
+        self.slider.setValue(0)
         self.slider.setSingleStep(1)
         self.slider.setPageStep(5)
         self.slider.setTracking(True)
         self.slider.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.slider.setEnabled(False)
 
-        self.slider_value = QLabel(f"{MIN_FAN_PCT}%")
-        self.slider_value.setStyleSheet("font-size: 18px; font-weight: bold; color: #ff9f43;")
+        self.slider_value = QLabel("0%")
+        self.slider_value.setStyleSheet(
+            "font-size: 18px; font-weight: bold; color: #ff9f43;"
+        )
         self.slider_value.setMinimumWidth(60)
-        self.slider_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.slider_value.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
 
+        clayout.addWidget(self._control_fan_label)
         clayout.addWidget(self.mode_toggle)
         clayout.addWidget(self.slider, stretch=1)
         clayout.addWidget(self.slider_value)
-
         layout.addWidget(control)
+
+        # ── Status bar ──
+        self.status_label = QLabel("Connecting to daemon...")
+        self.status_label.setObjectName("statusLabel")
+        layout.addWidget(self.status_label)
 
     # ── Menu bar ────────────────────────────────────────────────────────────
     def _build_menubar(self):
-        menubar = self.menuBar()
+        mb = self.menuBar()
 
-        # File menu
-        file_menu = menubar.addMenu("&File")
-        quit_action = QAction("&Quit", self)
-        quit_action.setShortcut(QKeySequence("Ctrl+Q"))
+        file_menu = mb.addMenu("&File")
+        quit_action = QAction("Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self._force_quit)
         file_menu.addAction(quit_action)
 
-        # Settings menu
-        settings_menu = menubar.addMenu("&Settings")
+        settings_menu = mb.addMenu("&Settings")
 
-        # Close to tray (checkable)
-        self.close_to_tray_action = QAction("Close to &Tray", self)
-        self.close_to_tray_action.setCheckable(True)
-        self.close_to_tray_action.setChecked(
-            self.settings.value("minimize_to_tray", True, type=bool)
+        self._close_to_tray_action = QAction("Close to Tray", self)
+        self._close_to_tray_action.setCheckable(True)
+        self._close_to_tray_action.setChecked(
+            self.settings.value("close_to_tray", True, type=bool)
         )
-        self.close_to_tray_action.toggled.connect(self._on_close_to_tray_toggled)
-        settings_menu.addAction(self.close_to_tray_action)
+        self._close_to_tray_action.toggled.connect(self._on_close_to_tray_toggled)
+        settings_menu.addAction(self._close_to_tray_action)
 
-        # Start in tray (checkable)
-        self.start_in_tray_action = QAction("&Start in Tray", self)
-        self.start_in_tray_action.setCheckable(True)
-        self.start_in_tray_action.setChecked(
+        self._start_in_tray_action = QAction("Start in Tray", self)
+        self._start_in_tray_action.setCheckable(True)
+        self._start_in_tray_action.setChecked(
             self.settings.value("start_in_tray", False, type=bool)
         )
-        self.start_in_tray_action.toggled.connect(self._on_start_in_tray_toggled)
-        settings_menu.addAction(self.start_in_tray_action)
+        self._start_in_tray_action.toggled.connect(self._on_start_in_tray_toggled)
+        settings_menu.addAction(self._start_in_tray_action)
 
-        # Autostart (checkable)
-        self.autostart_action = QAction("&Autostart", self)
-        self.autostart_action.setCheckable(True)
-        self.autostart_action.setChecked(self._autostart_enabled())
-        self.autostart_action.toggled.connect(self._on_autostart_toggled)
-        settings_menu.addAction(self.autostart_action)
+        self._autostart_action = QAction("Autostart", self)
+        self._autostart_action.setCheckable(True)
+        self._autostart_action.setChecked(self._autostart_enabled())
+        self._autostart_action.toggled.connect(self._on_autostart_toggled)
+        settings_menu.addAction(self._autostart_action)
 
         settings_menu.addSeparator()
 
-        # Poll interval submenu
-        poll_menu = settings_menu.addMenu("&Poll Interval")
-        self._poll_interval_ms = self.settings.value("poll_interval_ms", POLL_INTERVAL_MS, type=int)
-        self._poll_group = QActionGroup(self)
-        self._poll_group.setExclusive(True)
-        self._poll_actions = []
-        for label, ms in [("1s", 1000), ("1.5s", 1500), ("2s", 2000), ("3s", 3000), ("5s", 5000)]:
+        poll_menu = settings_menu.addMenu("Poll Interval")
+        poll_group = QActionGroup(self)
+        poll_group.setExclusive(True)
+        current_ms = self.settings.value("poll_interval_ms", POLL_INTERVAL_MS, type=int)
+        for ms, label in [(500, "0.5s"), (1000, "1s"), (1500, "1.5s"), (3000, "3s"), (5000, "5s")]:
             act = QAction(label, self)
             act.setCheckable(True)
-            act.setChecked(ms == self._poll_interval_ms)
+            act.setChecked(ms == current_ms)
             act.triggered.connect(lambda _=False, m=ms: self._set_poll_interval(m))
-            self._poll_group.addAction(act)
+            poll_group.addAction(act)
             poll_menu.addAction(act)
-            self._poll_actions.append(act)
 
-        # Graph window submenu
-        graph_menu = settings_menu.addMenu("&Graph Window")
-        self._graph_window = timedelta(
-            seconds=self.settings.value("graph_window_s", GRAPH_WINDOW.total_seconds(), type=int)
-        )
-        self._graph_group = QActionGroup(self)
-        self._graph_group.setExclusive(True)
-        self._graph_actions = []
-        for label, secs in [("2 min", 120), ("5 min", 300), ("10 min", 600), ("15 min", 900)]:
+        graph_menu = settings_menu.addMenu("Graph Window")
+        graph_group = QActionGroup(self)
+        graph_group.setExclusive(True)
+        current_min = self.settings.value("graph_window_min", 5, type=int)
+        for mins, label in [(1, "1 min"), (5, "5 min"), (15, "15 min"), (30, "30 min")]:
             act = QAction(label, self)
             act.setCheckable(True)
-            act.setChecked(secs == int(self._graph_window.total_seconds()))
-            act.triggered.connect(lambda _=False, s=secs: self._set_graph_window(s))
-            self._graph_group.addAction(act)
+            act.setChecked(mins == current_min)
+            act.triggered.connect(lambda _=False, m=mins: self._set_graph_window(m))
+            graph_group.addAction(act)
             graph_menu.addAction(act)
-            self._graph_actions.append(act)
 
+    # ── Settings handlers ───────────────────────────────────────────────────
     def _on_close_to_tray_toggled(self, checked: bool):
-        self.settings.setValue("minimize_to_tray", checked)
+        self.settings.setValue("close_to_tray", checked)
 
     def _on_start_in_tray_toggled(self, checked: bool):
         self.settings.setValue("start_in_tray", checked)
 
     def _autostart_enabled(self) -> bool:
-        return os.path.exists(os.path.expanduser("~/.config/autostart/poweradjust3.desktop"))
+        autostart_dir = os.path.expanduser("~/.config/autostart")
+        return os.path.exists(os.path.join(autostart_dir, "poweradjust3-ui.desktop"))
 
     def _on_autostart_toggled(self, checked: bool):
         autostart_dir = os.path.expanduser("~/.config/autostart")
-        dest = os.path.join(autostart_dir, "poweradjust3.desktop")
-        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poweradjust3.desktop")
+        desktop_file = os.path.join(autostart_dir, "poweradjust3-ui.desktop")
         if checked:
             os.makedirs(autostart_dir, exist_ok=True)
-            shutil.copy2(src, dest)
+            script = os.path.abspath(__file__)
+            content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Poweradjust 3 UI\n"
+                f"Exec={shutil.which('python3') or sys.executable} {script}\n"
+                "Terminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n"
+            )
+            with open(desktop_file, "w") as f:
+                f.write(content)
         else:
-            if os.path.exists(dest):
-                os.remove(dest)
+            if os.path.exists(desktop_file):
+                os.remove(desktop_file)
 
     def _set_poll_interval(self, ms: int):
-        self._poll_interval_ms = ms
         self.settings.setValue("poll_interval_ms", ms)
         self.poller.set_interval(ms)
 
-    def _set_graph_window(self, secs: int):
-        self._graph_window = timedelta(seconds=secs)
-        self.settings.setValue("graph_window_s", secs)
+    def _set_graph_window(self, minutes: int):
+        self.settings.setValue("graph_window_min", minutes)
+        self.graph.setXRange(
+            datetime.now() - timedelta(minutes=minutes),
+            datetime.now(),
+            padding=0,
+        )
 
-    # ── Tray icon ───────────────────────────────────────────────────────────
+    # ── System tray ─────────────────────────────────────────────────────────
     def _build_tray(self):
-        self.tray = QSystemTrayIcon(self)
-        self.tray.setIcon(self._make_icon())
+        self.tray = QSystemTrayIcon(self._make_icon(), self)
         self.tray.setToolTip("Poweradjust 3")
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray = None
-            return
 
-        menu = QMenu()
-        self._tray_status = QAction("Poweradjust 3", self)
-        self._tray_status.setEnabled(False)
-        menu.addAction(self._tray_status)
-        menu.addSeparator()
-
+        tray_menu = QMenu()
         show_action = QAction("Show", self)
-        show_action.triggered.connect(self._show_window)
-        menu.addAction(show_action)
-
+        show_action.triggered.connect(self.show)
+        tray_menu.addAction(show_action)
+        tray_menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self._force_quit)
-        menu.addAction(quit_action)
+        tray_menu.addAction(quit_action)
 
-        self.tray.setContextMenu(menu)
+        self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
-    def _make_icon(self) -> QIcon:
-        return _load_icon()
-
     def _on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self._show_window()
-
-    def _show_window(self):
-        self.showNormal()
-        self.activateWindow()
+            self.show()
+            self.activateWindow()
 
     # ── Signal connections ──────────────────────────────────────────────────
     def _connect_signals(self):
@@ -543,191 +495,181 @@ class PowerAdjustUI(QMainWindow):
     # ── Data handling ───────────────────────────────────────────────────────
     def _on_data(self, data: dict):
         self._daemon_connected = True
-        temp = data.get("gpu_temp", 0.0)
-        fan_pct = data.get("fan_pct", 0.0)
-        mode = data.get("mode", "auto")
-        is_idle = data.get("is_idle", False)
-        gpu_temps: dict[str, float] = data.get("gpu_temps", {})
-        gpu_names: dict[str, str] = data.get("gpu_names", {})
-        gpu_id: str = data.get("gpu_id", "")
-        all_gpu_ids: list[str] = data.get("all_gpu_ids", [])
-
+        fans = data.get("fans", {})
         now = datetime.now()
+
+        # Populate fan selector on first data
+        if not self._fan_ids:
+            self._populate_fan_selector(fans)
+
+        # Append to history buffers
         self.timestamps.append(now)
-        self.temps.append(temp)
-        self.fan_pcts.append(fan_pct)
+        for fid, fan_data in fans.items():
+            state = fan_data.get("state", {})
+            target = fan_data.get("target", {})
+            temp = state.get("gpu_temp")
+            pct = state.get("fan_pct")
+            if temp is not None and fid in self._fan_temps:
+                self._fan_temps[fid].append(temp)
+            if pct is not None and fid in self._fan_speeds:
+                self._fan_speeds[fid].append(pct)
 
-        # Populate GPU selector on first data with GPU list
-        if all_gpu_ids and not self._gpu_ids:
-            self._populate_gpu_selector(all_gpu_ids, gpu_names, gpu_id)
+        # Update fan card labels
+        for fid, fan_data in fans.items():
+            state = fan_data.get("state", {})
+            target = fan_data.get("target", {})
+            temp = state.get("gpu_temp")
+            pct = state.get("fan_pct")
+            mode = state.get("mode", "auto")
+            is_idle = state.get("is_idle", False)
 
-        # Update per-GPU temp labels and history
-        for gid, gtemp in gpu_temps.items():
-            if gid in self._gpu_temp_labels:
-                self._gpu_temp_labels[gid].setText(f"{gtemp:.1f}°C")
-            if gid in self._gpu_temp_history:
-                self._gpu_temp_history[gid].append(gtemp)
+            if fid in self._fan_temp_labels:
+                self._fan_temp_labels[fid].setText(f"{temp:.0f}°C" if temp is not None else "--")
+            if fid in self._fan_pct_labels:
+                self._fan_pct_labels[fid].setText(f"{pct:.0f}%" if pct is not None else "--")
+            if fid in self._fan_mode_labels:
+                if is_idle:
+                    self._fan_mode_labels[fid].setText("idle")
+                    self._fan_mode_labels[fid].setStyleSheet("color: #8b949e;")
+                elif mode == "manual":
+                    self._fan_mode_labels[fid].setText("manual")
+                    self._fan_mode_labels[fid].setStyleSheet("color: #ff9f43;")
+                else:
+                    self._fan_mode_labels[fid].setText("auto")
+                    self._fan_mode_labels[fid].setStyleSheet("color: #00d4aa;")
 
-        # Update main labels (shows the selected/target GPU)
-        self.temp_label.setText(f"{temp:.1f}")
-        self.fan_label.setText(f"{fan_pct:.0f}")
+        # Update control panel for selected fan
+        if self._selected_fan_id and self._selected_fan_id in fans:
+            fan_data = fans[self._selected_fan_id]
+            state = fan_data.get("state", {})
+            target = fan_data.get("target", {})
+            self._fan_targets[self._selected_fan_id] = target
 
-        # Update temp unit label to show which GPU
-        if gpu_id and gpu_id in self._gpu_names:
-            short_name = self._gpu_names[gpu_id]
-            self.temp_unit.setText(f"°C {short_name}")
-        else:
-            self.temp_unit.setText("°C GPU")
+            min_pct = target.get("min_pct", 0)
+            max_pct = target.get("max_pct", 100)
+            self.slider.setRange(min_pct, max_pct)
 
-        if is_idle:
-            self.status_label.setText(f"IDLE — fan at 0%  •  last update {now.strftime('%H:%M:%S')}")
-            self.status_label.setStyleSheet("color: #8b949e;")
-        else:
-            self.status_label.setText(f"Daemon connected  •  last update {now.strftime('%H:%M:%S')}")
-            self.status_label.setStyleSheet("")
+            mode = state.get("mode", "auto")
+            manual_pct = state.get("manual_pct", 0)
+            fan_pct = state.get("fan_pct", 0)
 
-        # Update tray tooltip + context menu status (GNOME ignores tooltips)
-        if self.tray:
-            idle_tag = "  •  IDLE" if is_idle else ""
-            status_text = f"GPU: {temp:.0f}°C  •  Fan: {fan_pct:.0f}%{idle_tag}"
-            self.tray.setToolTip(f"Poweradjust 3\n{status_text}")
-            self._tray_status.setText(status_text)
-
-        # Sync mode toggle from daemon (block signals to avoid feedback loop)
-        is_manual = (mode == "manual")
-        if self.mode_toggle.isChecked() != is_manual:
+            # Sync mode toggle (block signals to avoid feedback loop)
             self.mode_toggle.blockSignals(True)
-            self.mode_toggle.setChecked(is_manual)
+            self.mode_toggle.setChecked(mode == "manual")
             self.mode_toggle.blockSignals(False)
-            self.slider.setEnabled(is_manual)
 
-        # Sync GPU selection from daemon (in case it changed externally)
-        if gpu_id and gpu_id != self._selected_gpu_id and gpu_id in self._gpu_buttons:
-            self._selected_gpu_id = gpu_id
-            for gid, btn in self._gpu_buttons.items():
-                btn.blockSignals(True)
-                btn.setChecked(gid == gpu_id)
-                btn.blockSignals(False)
-                card = self._gpu_cards.get(gid)
-                if card:
-                    card.setProperty("selected", "true" if gid == gpu_id else "false")
-                    card.style().unpolish(card)
-                    card.style().polish(card)
-
-        # Update graph
-        if len(self.timestamps) > 1:
-            x = [t.timestamp() for t in self.timestamps]
-            self.fan_curve.setData(x, list(self.fan_pcts))
-
-            # Update per-GPU temp curves
-            for gid, curve in self._gpu_curves.items():
-                history = self._gpu_temp_history.get(gid)
-                if history and len(history) > 1:
-                    # Align x-axis: history may be shorter than timestamps
-                    offset = len(self.timestamps) - len(history)
-                    x_aligned = [t.timestamp() for t in list(self.timestamps)[offset:]]
-                    curve.setData(x_aligned, list(history))
-
-            # Auto-scroll x-axis
-            now_ts = now.timestamp()
-            self.graph.setXRange(now_ts - self._graph_window.total_seconds(), now_ts, padding=0.02)
-
-        # Update slider if daemon changed speed (not from our slider)
-        if abs(fan_pct - self._last_speed_set) > 1.0:
+            # Sync slider
             self.slider.blockSignals(True)
-            self.slider.setValue(int(fan_pct))
+            if mode == "manual":
+                self.slider.setEnabled(True)
+                self.slider.setValue(int(manual_pct))
+            else:
+                self.slider.setEnabled(False)
+                self.slider.setValue(int(fan_pct) if fan_pct is not None else 0)
             self.slider.blockSignals(False)
-            self.slider_value.setText(f"{fan_pct:.0f}%")
+
+            self.slider_value.setText(f"{self.slider.value()}%")
+            self._control_fan_label.setText(self._fan_names.get(self._selected_fan_id, ""))
+
+        # Update graph curves
+        self._update_graph()
+
+        # Update status label
+        fan_count = len(fans)
+        idle_fans = [fid for fid, fd in fans.items() if fd.get("state", {}).get("is_idle")]
+        idle_str = f"  ({len(idle_fans)} idle)" if idle_fans else ""
+        self.status_label.setText(
+            f"Connected — {fan_count} fan{'s' if fan_count != 1 else ''}{idle_str}"
+        )
+
+        # Update tray tooltip
+        if self.tray:
+            tooltip_parts = []
+            for fid, fan_data in fans.items():
+                state = fan_data.get("state", {})
+                name = self._fan_names.get(fid, fid)
+                temp = state.get("gpu_temp")
+                pct = state.get("fan_pct")
+                tooltip_parts.append(f"{name}: {temp:.0f}°C / {pct:.0f}%")
+            self.tray.setToolTip(" | ".join(tooltip_parts) if tooltip_parts else "Poweradjust 3")
 
     def _on_poll_error(self, msg: str):
-        if self._daemon_connected:
-            self.status_label.setText("Connection lost — retrying...")
-            self.status_label.setStyleSheet("color: #f85149;")
-        else:
-            self.status_label.setText(f"Daemon not reachable ({msg})")
-            self.status_label.setStyleSheet("color: #f85149;")
+        self._daemon_connected = False
+        self.status_label.setText(f"Disconnected — {msg}")
 
-    def _on_slider_changed(self, value: int):
-        self.slider_value.setText(f"{value}%")
-        self._last_speed_set = float(value)
-        self._send_speed(value)
+    # ── Graph update ────────────────────────────────────────────────────────
+    def _update_graph(self):
+        if not self.timestamps:
+            return
+        ts = list(self.timestamps)
+        for fid in self._fan_ids:
+            temps = self._fan_temps.get(fid, deque())
+            speeds = self._fan_speeds.get(fid, deque())
+            if not temps:
+                continue
+            # Align to timestamps length (buffers may be shorter initially)
+            offset = len(ts) - len(temps)
+            t_slice = ts[max(0, offset):]
+            if fid in self._fan_curves:
+                self._fan_curves[fid].setData(t_slice, list(temps))
+            if fid in self._fan_speed_curves:
+                s_offset = len(ts) - len(speeds)
+                s_slice = ts[max(0, s_offset):]
+                self._fan_speed_curves[fid].setData(s_slice, list(speeds))
 
-    def _send_speed(self, pct: int):
-        """Send speed change to daemon via HTTP POST."""
-        url = f"http://{API_HOST}:{API_PORT}/api/speed"
-        req = QNetworkRequest(url)
-        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
-        body = json.dumps({"pct": pct}).encode()
-        self._nam.post(req, body)
+        # Set x-range to graph window
+        window_min = self.settings.value("graph_window_min", 5, type=int)
+        self.graph.setXRange(
+            datetime.now() - timedelta(minutes=window_min),
+            datetime.now(),
+            padding=0,
+        )
 
-    def _on_mode_toggled(self, checked: bool):
-        """Handle manual/auto mode toggle."""
-        mode = "manual" if checked else "auto"
-        self.slider.setEnabled(checked)
-        self._send_mode(mode)
+    # ── Fan selector ────────────────────────────────────────────────────────
+    def _populate_fan_selector(self, fans: dict):
+        self._fan_ids = list(fans.keys())
+        for i, fid in enumerate(self._fan_ids):
+            fan_data = fans[fid]
+            target = fan_data.get("target", {})
+            name = target.get("name", fid)
+            color = FAN_COLORS[i % len(FAN_COLORS)]
+            self._fan_names[fid] = name
+            self._fan_targets[fid] = target
+            self._fan_temps[fid] = deque(maxlen=MAX_POINTS)
+            self._fan_speeds[fid] = deque(maxlen=MAX_POINTS)
 
-    def _send_mode(self, mode: str):
-        """Send mode change to daemon via HTTP POST."""
-        url = f"http://{API_HOST}:{API_PORT}/api/mode"
-        req = QNetworkRequest(url)
-        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
-        body = json.dumps({"mode": mode}).encode()
-        self._nam.post(req, body)
+            # Create fan card
+            card = self._make_fan_card(fid, name, color)
+            self._fan_cards[fid] = card
+            self._fan_layout.addWidget(card)
 
-    # ── GPU selection ───────────────────────────────────────────────────────
-    def _populate_gpu_selector(self, gpu_ids: list[str], gpu_names: dict[str, str], selected_id: str):
-        """Create GPU cards and graph curves when the GPU list first arrives."""
-        self._gpu_ids = gpu_ids
-        self._gpu_names = gpu_names
-        self._selected_gpu_id = selected_id
+            # Create graph curves
+            pen = pg.mkPen(color, width=2)
+            curve = self.graph.plot(pen=pen, name=f"{name} temp")
+            self._fan_curves[fid] = curve
 
-        # Clear existing cards
-        while self._gpu_layout.count():
-            item = self._gpu_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-        self._gpu_cards.clear()
-        self._gpu_temp_labels.clear()
-        self._gpu_buttons.clear()
-        self._gpu_button_group = QButtonGroup(self)
-        self._gpu_button_group.setExclusive(True)
+            speed_pen = pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine)
+            speed_curve = self.graph.plot(pen=speed_pen, name=f"{name} fan", yAxis="right")
+            self._fan_speed_curves[fid] = speed_curve
 
-        # Create a card per GPU
-        for i, gpu_id in enumerate(gpu_ids):
-            color = GPU_COLORS[i % len(GPU_COLORS)]
-            name = gpu_names.get(gpu_id, gpu_id)
-            card = self._make_gpu_card(gpu_id, name, color)
-            self._gpu_layout.addWidget(card)
-            self._gpu_temp_history[gpu_id] = deque(maxlen=MAX_POINTS)
+        # Select first fan by default
+        if self._fan_ids:
+            first = self._fan_ids[0]
+            self._selected_fan_id = first
+            if first in self._fan_buttons:
+                self._fan_buttons[first].setChecked(True)
+            self._on_fan_card_toggled(first, True)
 
-            # Create graph curve for this GPU
-            curve = self.graph.plot(
-                pen=pg.mkPen(color=color, width=2),
-                name=name,
-            )
-            self._gpu_curves[gpu_id] = curve
-
-        self._gpu_layout.addStretch()
-        self.graph.replot()
-
-        # Select the current target GPU
-        if selected_id in self._gpu_buttons:
-            self._gpu_buttons[selected_id].setChecked(True)
-        elif self._gpu_buttons:
-            first_id = next(iter(self._gpu_buttons))
-            self._gpu_buttons[first_id].setChecked(True)
-
-    def _make_gpu_card(self, gpu_id: str, name: str, color: str) -> QFrame:
-        """Build a single GPU selection card."""
+    def _make_fan_card(self, fan_id: str, name: str, color: str) -> QFrame:
         card = QFrame()
-        card.setObjectName("gpuCard")
+        card.setObjectName("fanCard")
         card.setProperty("selected", "false")
         card.setCursor(Qt.CursorShape.PointingHandCursor)
-        card.setMinimumWidth(160)
+        card.setFixedHeight(72)
+        card.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         vlayout = QVBoxLayout(card)
-        vlayout.setContentsMargins(12, 8, 12, 8)
+        vlayout.setContentsMargins(10, 6, 10, 6)
         vlayout.setSpacing(2)
 
         # Top row: color dot + name
@@ -739,100 +681,132 @@ class PowerAdjustUI(QMainWindow):
             f"background-color: {color}; border-radius: 5px;"
         )
         name_label = QLabel(name)
-        name_label.setStyleSheet("font-weight: bold; font-size: 13px;")
-        name_label.setToolTip(gpu_id)
+        name_label.setStyleSheet("font-weight: bold; font-size: 12px;")
         top_row.addWidget(dot)
-        top_row.addWidget(name_label, stretch=1)
+        top_row.addWidget(name_label)
+        top_row.addStretch()
         vlayout.addLayout(top_row)
 
-        # PCI ID (short form)
-        pci_short = gpu_id.split(":")[-2] + ":" + gpu_id.split(":")[-1] if ":" in gpu_id else gpu_id
-        pci_label = QLabel(pci_short)
-        pci_label.setStyleSheet("color: #8b949e; font-size: 11px;")
-        vlayout.addWidget(pci_label)
-
-        # Temp (large, colored)
+        # Bottom row: temp + pct + mode
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
         temp_label = QLabel("--")
-        temp_label.setStyleSheet(f"font-size: 22px; font-weight: bold; color: {color};")
-        vlayout.addWidget(temp_label)
-        self._gpu_temp_labels[gpu_id] = temp_label
+        temp_label.setStyleSheet("font-size: 11px; color: #e6edf3;")
+        pct_label = QLabel("--")
+        pct_label.setStyleSheet("font-size: 11px; color: #ff9f43;")
+        mode_label = QLabel("auto")
+        mode_label.setStyleSheet("font-size: 11px; color: #00d4aa;")
+        bottom_row.addWidget(temp_label)
+        bottom_row.addWidget(pct_label)
+        bottom_row.addWidget(mode_label)
+        bottom_row.addStretch()
+        vlayout.addLayout(bottom_row)
 
-        # Hidden radio button for selection (clicking the card toggles it)
+        # Hidden radio button for selection
         btn = QRadioButton()
         btn.setVisible(False)
-        btn.setChecked(False)
-        btn.toggled.connect(lambda checked, gid=gpu_id: self._on_gpu_card_toggled(gid, checked))
-        self._gpu_button_group.addButton(btn)
-        self._gpu_buttons[gpu_id] = btn
+        btn.toggled.connect(lambda checked, fid=fan_id: self._on_fan_card_toggled(fid, checked))
+        self._fan_button_group.addButton(btn)
+        self._fan_buttons[fan_id] = btn
+        vlayout.addWidget(btn)
 
-        # Click on card selects the radio button
-        card.mousePressEvent = lambda event, b=btn: b.click()  # type: ignore[assignment]
+        # Store labels
+        self._fan_temp_labels[fan_id] = temp_label
+        self._fan_pct_labels[fan_id] = pct_label
+        self._fan_mode_labels[fan_id] = mode_label
 
-        self._gpu_cards[gpu_id] = card
+        # Click to select
+        card.mousePressEvent = lambda e, fid=fan_id: self._select_fan(fid)
         return card
 
-    def _on_gpu_card_toggled(self, gpu_id: str, checked: bool):
-        """Update card border styling and send GPU selection to daemon."""
-        card = self._gpu_cards.get(gpu_id)
-        if card:
-            card.setProperty("selected", "true" if checked else "false")
+    def _select_fan(self, fan_id: str):
+        if fan_id in self._fan_buttons:
+            self._fan_buttons[fan_id].setChecked(True)
+
+    def _on_fan_card_toggled(self, fan_id: str, checked: bool):
+        if checked:
+            self._selected_fan_id = fan_id
+        for fid, card in self._fan_cards.items():
+            card.setProperty("selected", "true" if fid == fan_id else "false")
             card.style().unpolish(card)
             card.style().polish(card)
 
-        if checked:
-            self._selected_gpu_id = gpu_id
-            self.settings.setValue("selected_gpu_id", gpu_id)
-            self._send_gpu(gpu_id)
+    # ── Control handlers ────────────────────────────────────────────────────
+    def _on_slider_changed(self, value: int):
+        self.slider_value.setText(f"{value}%")
+        if self.mode_toggle.isChecked() and self._selected_fan_id:
+            self._send_speed(value)
 
-    def _send_gpu(self, gpu_id: str):
-        """Send GPU target change to daemon via HTTP POST."""
-        url = f"http://{API_HOST}:{API_PORT}/api/gpu"
-        req = QNetworkRequest(url)
-        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
-        body = json.dumps({"gpu_id": gpu_id}).encode()
-        self._nam.post(req, body)
+    def _on_mode_toggled(self, checked: bool):
+        if self._selected_fan_id:
+            self._send_mode("manual" if checked else "auto")
+        self.slider.setEnabled(checked)
+
+    def _send_speed(self, pct: int):
+        if not self._selected_fan_id:
+            return
+        url = f"http://{API_HOST}:{API_PORT}/api/fans/{self._selected_fan_id}/speed"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"pct": pct}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=3)
+        except Exception:
+            pass
+
+    def _send_mode(self, mode: str):
+        if not self._selected_fan_id:
+            return
+        url = f"http://{API_HOST}:{API_PORT}/api/fans/{self._selected_fan_id}/mode"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"mode": mode}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=3)
+        except Exception:
+            pass
 
     # ── Window events ───────────────────────────────────────────────────────
     def closeEvent(self, event):
-        """Minimize to tray instead of closing if setting is enabled."""
-        minimize_to_tray = self.settings.value("minimize_to_tray", True, type=bool)
-        if minimize_to_tray and self.tray and self.tray.isVisible():
+        if self._close_to_tray_action.isChecked():
             event.ignore()
             self.hide()
+            self.tray.showMessage(
+                "Poweradjust 3",
+                "Running in system tray",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
         else:
-            self.poller.stop()
-            event.accept()
+            self._force_quit()
 
     def _force_quit(self):
         self.poller.stop()
-        if self.tray:
-            self.tray.hide()
         QApplication.quit()
+
+    # ── Icon helper ─────────────────────────────────────────────────────────
+    def _make_icon(self) -> QIcon:
+        return _load_icon()
 
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 def main():
-    parser = argparse.ArgumentParser(description="Poweradjust 3 Desktop UI")
-    parser.add_argument("--tray", action="store_true",
-                        help="Start minimized to system tray")
+    parser = argparse.ArgumentParser(description="Poweradjust 3 UI")
+    parser.add_argument("--tray", action="store_true", help="Start minimized to system tray")
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
     app.setApplicationName("PowerAdjust3")
-    app.setDesktopFileName("poweradjust3")
-    app.setWindowIcon(_load_icon())
     app.setStyleSheet(DARK_QSS)
 
-    # PyQtGraph global style
-    pg.setConfigOption("background", "#0d1117")
-    pg.setConfigOption("foreground", "#e6edf3")
-
-    # Respect saved "start in tray" setting (CLI flag overrides)
-    settings = QSettings("Aquacomputer", "PowerAdjust3")
-    start_in_tray = args.tray or settings.value("start_in_tray", False, type=bool)
-
-    window = PowerAdjustUI(start_in_tray=start_in_tray)
-    if start_in_tray and window.tray:
+    window = PowerAdjustUI(start_in_tray=args.tray)
+    if args.tray:
         window.hide()
     else:
         window.show()
