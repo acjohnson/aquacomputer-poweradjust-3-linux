@@ -168,6 +168,20 @@ class GpuInfo:
     sources: list[str]
 
 
+def _normalize_pci_id(pci_id: str) -> str:
+    """Normalize PCI bus ID to 4-digit domain form.
+
+    nvidia-smi reports '00000000:05:00.0' (8-digit domain) but config files
+    and hwmon use '0000:05:00.0' (4-digit). Both should match.
+    """
+    if ":" in pci_id:
+        domain, rest = pci_id.split(":", 1)
+        # Truncate or pad domain to 4 hex digits
+        domain = domain[-4:].zfill(4)
+        return f"{domain}:{rest}"
+    return pci_id
+
+
 def _enumerate_nvidia_smi() -> list[GpuInfo]:
     try:
         result = subprocess.run(
@@ -181,7 +195,7 @@ def _enumerate_nvidia_smi() -> list[GpuInfo]:
         for line in result.stdout.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 3:
-                gpus.append(GpuInfo(id=parts[1], name=parts[2], sources=["nvidia-smi"]))
+                gpus.append(GpuInfo(id=_normalize_pci_id(parts[1]), name=parts[2], sources=["nvidia-smi"]))
         return gpus
     except (subprocess.TimeoutExpired, OSError):
         return []
@@ -217,7 +231,7 @@ def _enumerate_hwmon() -> list[GpuInfo]:
                 pass
         if not pci_id:
             continue
-        gpus.append(GpuInfo(id=pci_id, name=driver.capitalize(), sources=["hwmon"]))
+        gpus.append(GpuInfo(id=_normalize_pci_id(pci_id), name=driver.capitalize(), sources=["hwmon"]))
     return gpus
 
 
@@ -395,7 +409,7 @@ def _write_fan(target: FanTarget, pct: float, fd: int | None = None,
         write_speed(fd, pct, bypass_min=bypass_min)
         return _pct_to_raw(pct)
     elif target.output_type == "nvidia-smi":
-        write_gpu_fan(target.source_gpu_id, pct)
+        write_gpu_fan(_normalize_pci_id(target.source_gpu_id), pct)
         return int(pct)
     else:
         raise ValueError(f"Unknown output_type: {target.output_type}")
@@ -502,7 +516,7 @@ def _daemon_tick(state: DaemonState, target: FanTarget) -> None:
     fan_state = state.states[target.id]
 
     # Read GPU temperature
-    gpu = state.gpus.get(target.source_gpu_id)
+    gpu = state.gpus.get(_normalize_pci_id(target.source_gpu_id))
     if gpu is None:
         _log("warn", f"[{target.id}] GPU {target.source_gpu_id} not found, skipping")
         return
@@ -513,7 +527,7 @@ def _daemon_tick(state: DaemonState, target: FanTarget) -> None:
         return
 
     fan_state.gpu_temp = temp
-    fan_state.gpu_utilization = read_gpu_utilization(target.source_gpu_id)
+    fan_state.gpu_utilization = read_gpu_utilization(_normalize_pci_id(target.source_gpu_id))
 
     # Idle detection
     util = fan_state.gpu_utilization

@@ -372,6 +372,24 @@ def test_daemon_tick_nvidia_smi_output():
     assert mock_write.call_args[0][1] == pytest.approx(89.4)
 
 
+# ─── _normalize_pci_id ───────────────────────────────────────────────────────
+
+def test_normalize_pci_id_8digit_to_4digit():
+    assert poweradjust3._normalize_pci_id("00000000:05:00.0") == "0000:05:00.0"
+
+
+def test_normalize_pci_id_4digit_unchanged():
+    assert poweradjust3._normalize_pci_id("0000:05:00.0") == "0000:05:00.0"
+
+
+def test_normalize_pci_id_nonzero_domain():
+    assert poweradjust3._normalize_pci_id("00000001:83:00.0") == "0001:83:00.0"
+
+
+def test_normalize_pci_id_no_colon():
+    assert poweradjust3._normalize_pci_id("nvidia.0") == "nvidia.0"
+
+
 # ─── read_gpu_temp ───────────────────────────────────────────────────────────
 
 def test_read_gpu_temp_nvidia_smi():
