@@ -31,6 +31,11 @@ from dataclasses import dataclass, asdict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
+try:
+    import pynvml
+except ImportError:
+    pynvml = None
+
 # ─── HID ioctl definitions ───────────────────────────────────────────────────
 _IOC_READ = 2
 _IOC_WRITE = 1
@@ -306,29 +311,66 @@ def read_gpu_temp(gpu: GpuInfo) -> float:
     raise RuntimeError(f"No temperature source for GPU {gpu.id}")
 
 
-# ─── GPU fan control (nvidia-smi) ────────────────────────────────────────────
+# ─── GPU fan control (NVML) ──────────────────────────────────────────────────
+_nvml_initialized = False
+_nvml_pci_to_index: dict[str, int] = {}
+
+
+def _nvml_init() -> None:
+    """Initialize NVML and build PCI-bus-ID → device-index mapping."""
+    global _nvml_initialized, _nvml_pci_to_index
+    if pynvml is None:
+        raise RuntimeError("pynvml (nvidia-ml-py) is not installed")
+    pynvml.nvmlInit()
+    _nvml_initialized = True
+    count = pynvml.nvmlDeviceGetCount()
+    for i in range(count):
+        handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+        pci = pynvml.nvmlDeviceGetPciInfo(handle)
+        pci_id = _normalize_pci_id(pci.busId)
+        _nvml_pci_to_index[pci_id] = i
+    _log("info", f"NVML initialized: {count} GPU(s) — {list(_nvml_pci_to_index.keys())}")
+
+
+def _nvml_shutdown() -> None:
+    """Shut down NVML."""
+    global _nvml_initialized
+    if _nvml_initialized:
+        pynvml.nvmlShutdown()
+        _nvml_initialized = False
+
+
+def _nvml_get_handle(gpu_id: str):
+    """Get NVML device handle for a normalized PCI bus ID."""
+    idx = _nvml_pci_to_index.get(_normalize_pci_id(gpu_id))
+    if idx is None:
+        raise RuntimeError(f"GPU {gpu_id} not found in NVML")
+    return pynvml.nvmlDeviceGetHandleByIndex(idx)
+
+
 def write_gpu_fan(gpu_id: str, pct: float) -> None:
-    """Set GPU fan speed via nvidia-smi. Requires root or persistence mode."""
-    cmd = ["nvidia-smi", f"--id={gpu_id}", f"--gpu-fan={int(pct)}"]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-    if result.returncode != 0:
-        raise RuntimeError(f"nvidia-smi fan write failed: {result.stderr.strip()}")
+    """Set GPU fan speed via NVML. Requires root."""
+    if pynvml is None:
+        raise RuntimeError("pynvml (nvidia-ml-py) is not installed")
+    handle = _nvml_get_handle(gpu_id)
+    fan_count = pynvml.nvmlDeviceGetNumFans(handle)
+    if fan_count == 0:
+        raise RuntimeError(f"GPU {gpu_id} has no controllable fans")
+    for fan_idx in range(fan_count):
+        pynvml.nvmlDeviceSetFanSpeed_v2(handle, fan_idx, int(pct))
 
 
 def read_gpu_fan(gpu_id: str) -> float | None:
-    """Read current GPU fan speed via nvidia-smi. Returns None on failure."""
+    """Read current GPU fan speed via NVML. Returns None on failure."""
+    if pynvml is None:
+        return None
     try:
-        cmd = ["nvidia-smi", f"--id={gpu_id}",
-               "--query-gpu=fan.speed",
-               "--format=csv,noheader,nounits"]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        if result.returncode != 0:
+        handle = _nvml_get_handle(gpu_id)
+        fan_count = pynvml.nvmlDeviceGetNumFans(handle)
+        if fan_count == 0:
             return None
-        val = result.stdout.strip()
-        if val == "[N/A]":
-            return None
-        return float(val)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return float(pynvml.nvmlDeviceGetFanSpeed_v2(handle, 0))
+    except (pynvml.NVMLError, RuntimeError):
         return None
 
 
@@ -491,6 +533,11 @@ def run_daemon(state: DaemonState, poll_interval: float = 2.0) -> None:
         state.fd = open_device("/dev/hidraw0")
         _log("info", f"HID device opened for {len(hid_targets)} target(s)")
 
+    # Initialize NVML if any target uses GPU fan control
+    nvml_targets = [t for t in targets if t.output_type == "nvidia-smi"]
+    if nvml_targets:
+        _nvml_init()
+
     state.running = True
     _log("info", f"Daemon started with {len(targets)} fan target(s), polling every {poll_interval}s")
     for t in targets:
@@ -508,6 +555,7 @@ def run_daemon(state: DaemonState, poll_interval: float = 2.0) -> None:
         state.running = False
         if state.fd is not None:
             os.close(state.fd)
+        _nvml_shutdown()
         _log("info", "Daemon stopped")
 
 

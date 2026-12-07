@@ -631,38 +631,91 @@ def test_fan_state_idle_since_default():
     assert state.states["pa3"].idle_since is None
 
 
-# ─── write_gpu_fan / read_gpu_fan ────────────────────────────────────────────
+# ─── write_gpu_fan / read_gpu_fan (NVML) ─────────────────────────────────────
 
-def test_write_gpu_fan_calls_nvidia_smi():
-    with patch("poweradjust3.subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=0, stdout="")
-        poweradjust3.write_gpu_fan("0", 75)
-    mock_run.assert_called_once()
-    args = mock_run.call_args[0][0]
-    assert "nvidia-smi" in args
-    assert "--gpu-fan=75" in args
+def _mock_nvml_handle():
+    """Return a MagicMock handle for NVML device operations."""
+    return MagicMock()
 
 
-def test_read_gpu_fan_parses_output():
-    fake_output = "75\n"
-    with patch("poweradjust3.subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=0, stdout=fake_output)
-        pct = poweradjust3.read_gpu_fan("0")
+def test_write_gpu_fan_calls_pynvml():
+    handle = _mock_nvml_handle()
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.nvmlDeviceGetHandleByIndex.return_value = handle
+        mock_nvml.nvmlDeviceGetNumFans.return_value = 1
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        poweradjust3.write_gpu_fan("0000:05:00.0", 75)
+    mock_nvml.nvmlDeviceSetFanSpeed_v2.assert_called_once_with(handle, 0, 75)
+
+
+def test_write_gpu_fan_multiple_fans():
+    handle = _mock_nvml_handle()
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.nvmlDeviceGetHandleByIndex.return_value = handle
+        mock_nvml.nvmlDeviceGetNumFans.return_value = 2
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        poweradjust3.write_gpu_fan("0000:05:00.0", 50)
+    assert mock_nvml.nvmlDeviceSetFanSpeed_v2.call_count == 2
+    mock_nvml.nvmlDeviceSetFanSpeed_v2.assert_any_call(handle, 0, 50)
+    mock_nvml.nvmlDeviceSetFanSpeed_v2.assert_any_call(handle, 1, 50)
+
+
+def test_write_gpu_fan_pynvml_not_installed():
+    with patch("poweradjust3.pynvml", None):
+        with pytest.raises(RuntimeError, match="pynvml"):
+            poweradjust3.write_gpu_fan("0000:05:00.0", 50)
+
+
+def test_write_gpu_fan_gpu_not_found():
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        poweradjust3._nvml_pci_to_index = {}
+        with pytest.raises(RuntimeError, match="not found in NVML"):
+            poweradjust3.write_gpu_fan("0000:ff:00.0", 50)
+
+
+def test_write_gpu_fan_no_fans():
+    handle = _mock_nvml_handle()
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.nvmlDeviceGetHandleByIndex.return_value = handle
+        mock_nvml.nvmlDeviceGetNumFans.return_value = 0
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        with pytest.raises(RuntimeError, match="no controllable fans"):
+            poweradjust3.write_gpu_fan("0000:05:00.0", 50)
+
+
+def test_read_gpu_fan_returns_speed():
+    handle = _mock_nvml_handle()
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.nvmlDeviceGetHandleByIndex.return_value = handle
+        mock_nvml.nvmlDeviceGetNumFans.return_value = 1
+        mock_nvml.nvmlDeviceGetFanSpeed_v2.return_value = 75
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        pct = poweradjust3.read_gpu_fan("0000:05:00.0")
     assert pct == 75.0
 
 
-def test_read_gpu_fan_na_returns_none():
-    fake_output = "[N/A]\n"
-    with patch("poweradjust3.subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=0, stdout=fake_output)
-        pct = poweradjust3.read_gpu_fan("0")
+def test_read_gpu_fan_pynvml_not_installed():
+    with patch("poweradjust3.pynvml", None):
+        pct = poweradjust3.read_gpu_fan("0000:05:00.0")
+    assert pct is None
+
+
+def test_read_gpu_fan_no_fans():
+    handle = _mock_nvml_handle()
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.nvmlDeviceGetHandleByIndex.return_value = handle
+        mock_nvml.nvmlDeviceGetNumFans.return_value = 0
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        pct = poweradjust3.read_gpu_fan("0000:05:00.0")
     assert pct is None
 
 
 def test_read_gpu_fan_error_returns_none():
-    with patch("poweradjust3.subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=1, stdout="")
-        pct = poweradjust3.read_gpu_fan("0")
+    with patch("poweradjust3.pynvml") as mock_nvml:
+        mock_nvml.NVMLError = type("NVMLError", (Exception,), {})
+        mock_nvml.nvmlDeviceGetHandleByIndex.side_effect = mock_nvml.NVMLError("test")
+        poweradjust3._nvml_pci_to_index["0000:05:00.0"] = 0
+        pct = poweradjust3.read_gpu_fan("0000:05:00.0")
     assert pct is None
 
 

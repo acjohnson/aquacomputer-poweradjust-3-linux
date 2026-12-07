@@ -258,6 +258,7 @@ class PowerAdjustUI(QMainWindow):
         self._fan_ids: list[str] = []
         self._fan_names: dict[str, str] = {}
         self._fan_targets: dict[str, dict] = {}
+        self._fan_graphs: dict[str, pg.PlotWidget] = {}
         self._fan_curves: dict[str, object] = {}
         self._fan_speed_curves: dict[str, object] = {}
         self._fan_cards: dict[str, QFrame] = {}
@@ -296,23 +297,10 @@ class PowerAdjustUI(QMainWindow):
         self._fan_button_group.setExclusive(True)
         layout.addWidget(self.fan_selector)
 
-        # ── Graph ──
-        self.graph = pg.PlotWidget()
-        self.graph.setBackground("#0d1117")
-        self.graph.setLabel("left", "GPU Temp (°C)", color="#00d4aa")
-        self.graph.setLabel("right", "Fan Speed (%)", color="#ff9f43")
-        self.graph.showGrid(x=True, y=True, alpha=0.15)
-        self.graph.setAxisItems({"bottom": pg.DateAxisItem(orientation="bottom")})
-        self.graph.getAxis("bottom").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
-        self.graph.getAxis("left").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
-        self.graph.getAxis("right").setStyle(tickFont=pg.QtGui.QFont("monospace", 9))
-        self.graph.setYRange(20, 100)
-        self.graph.getAxis("left").setPen(pg.mkPen("#00d4aa"))
-        self.graph.showAxis("right")
-        self.graph.getAxis("right").setStyle(showValues=True)
-        self.graph.getAxis("right").setPen(pg.mkPen("#ff9f43"))
-        self.graph.addLegend(offset=(10, 10), labelSize=11)
-        layout.addWidget(self.graph, stretch=1)
+        # ── Graphs (one per fan, created dynamically) ──
+        self._graph_layout = QVBoxLayout()
+        self._graph_layout.setSpacing(6)
+        layout.addLayout(self._graph_layout, stretch=1)
 
         # ── Fan speed control (per selected fan) ──
         control = QGroupBox("Fan Speed Control")
@@ -458,11 +446,10 @@ class PowerAdjustUI(QMainWindow):
 
     def _set_graph_window(self, minutes: int):
         self.settings.setValue("graph_window_min", minutes)
-        self.graph.setXRange(
-            datetime.now() - timedelta(minutes=minutes),
-            datetime.now(),
-            padding=0,
-        )
+        now_ts = datetime.now().timestamp()
+        x_range = (now_ts - minutes * 60, now_ts)
+        for graph in self._fan_graphs.values():
+            graph.setXRange(*x_range, padding=0)
 
     # ── System tray ─────────────────────────────────────────────────────────
     def _build_tray(self):
@@ -470,6 +457,10 @@ class PowerAdjustUI(QMainWindow):
         self.tray.setToolTip("Poweradjust 3")
 
         tray_menu = QMenu()
+        self._tray_status = QAction("Poweradjust 3", self)
+        self._tray_status.setEnabled(False)
+        tray_menu.addAction(self._tray_status)
+        tray_menu.addSeparator()
         show_action = QAction("Show", self)
         show_action.triggered.connect(self.show)
         tray_menu.addAction(show_action)
@@ -582,7 +573,7 @@ class PowerAdjustUI(QMainWindow):
             f"Connected — {fan_count} fan{'s' if fan_count != 1 else ''}{idle_str}"
         )
 
-        # Update tray tooltip
+        # Update tray tooltip and status line
         if self.tray:
             tooltip_parts = []
             for fid, fan_data in fans.items():
@@ -591,7 +582,9 @@ class PowerAdjustUI(QMainWindow):
                 temp = state.get("gpu_temp")
                 pct = state.get("fan_pct")
                 tooltip_parts.append(f"{name}: {temp:.0f}°C / {pct:.0f}%")
-            self.tray.setToolTip(" | ".join(tooltip_parts) if tooltip_parts else "Poweradjust 3")
+            status_text = " | ".join(tooltip_parts) if tooltip_parts else "Poweradjust 3"
+            self.tray.setToolTip(status_text)
+            self._tray_status.setText(status_text)
 
     def _on_poll_error(self, msg: str):
         self._daemon_connected = False
@@ -601,7 +594,7 @@ class PowerAdjustUI(QMainWindow):
     def _update_graph(self):
         if not self.timestamps:
             return
-        ts = list(self.timestamps)
+        ts = [t.timestamp() for t in self.timestamps]
         for fid in self._fan_ids:
             temps = self._fan_temps.get(fid, deque())
             speeds = self._fan_speeds.get(fid, deque())
@@ -619,11 +612,10 @@ class PowerAdjustUI(QMainWindow):
 
         # Set x-range to graph window
         window_min = self.settings.value("graph_window_min", 5, type=int)
-        self.graph.setXRange(
-            datetime.now() - timedelta(minutes=window_min),
-            datetime.now(),
-            padding=0,
-        )
+        now_ts = datetime.now().timestamp()
+        x_range = (now_ts - window_min * 60, now_ts)
+        for graph in self._fan_graphs.values():
+            graph.setXRange(*x_range, padding=0)
 
     # ── Fan selector ────────────────────────────────────────────────────────
     def _populate_fan_selector(self, fans: dict):
@@ -643,13 +635,28 @@ class PowerAdjustUI(QMainWindow):
             self._fan_cards[fid] = card
             self._fan_layout.addWidget(card)
 
-            # Create graph curves
+            # Create a dedicated graph for this fan (dual Y-axis: temp left, speed right)
+            graph = pg.PlotWidget()
+            graph.setBackground("#0d1117")
+            graph.setLabel("left", "Temp (°C)", color="#69db7c")
+            graph.setLabel("right", "Speed (%)", color="#ffd43b")
+            graph.getAxis("right").setPen(pg.mkPen("#ffd43b"))
+            graph.getAxis("left").setPen(pg.mkPen("#69db7c"))
+            graph.getAxis("bottom").setPen(pg.mkPen("#888"))
+            graph.getAxis("left").setPen(pg.mkPen("#888"))
+            graph.setTitle(f"  {name}", color="#ccc")
+            graph.setYRange(0, 100)
+            self._graph_layout.addWidget(graph)
+            self._fan_graphs[fid] = graph
+
+            # Temp curve (solid, left axis)
             pen = pg.mkPen(color, width=2)
-            curve = self.graph.plot(pen=pen, name=f"{name} temp")
+            curve = graph.plot(pen=pen, name=f"{name} temp")
             self._fan_curves[fid] = curve
 
-            speed_pen = pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine)
-            speed_curve = self.graph.plot(pen=speed_pen, name=f"{name} fan", yAxis="right")
+            # Speed curve (dashed, right axis)
+            speed_pen = pg.mkPen(color, width=2, style=Qt.DashLine)
+            speed_curve = graph.plot(pen=speed_pen, name=f"{name} speed")
             self._fan_speed_curves[fid] = speed_curve
 
         # Select first fan by default

@@ -4,10 +4,9 @@ After=multi-user.target
 
 [Service]
 Type=simple
-User=acjohnson
 WorkingDirectory=/home/acjohnson/Projects/aquacomputer-poweradjust-3-linux
 Environment=PA3_LOG_LEVEL=info
-ExecStart=/usr/bin/python3 /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/poweradjust3.py --daemon --config /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/config.json --poll-interval 5 --api-port 8765
+ExecStart=/home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/.venv/bin/python /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/poweradjust3.py --daemon --config /home/acjohnson/Projects/aquacomputer-poweradjust-3-linux/config.json --poll-interval 5 --api-port 8765
 Restart=on-failure
 RestartSec=5
 
