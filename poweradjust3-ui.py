@@ -31,7 +31,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize, QLoggingCategory
+from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize, QLoggingCategory, QLockFile, QStandardPaths
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QPainter, QColor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -851,6 +851,11 @@ def main():
     app.setApplicationName("Poweradjust3")
     app.setDesktopFileName("poweradjust3")
     app.setStyleSheet(DARK_QSS)
+
+    lock = QLockFile(os.path.join(QStandardPaths.writableLocation(QStandardPaths.TempLocation), "poweradjust3-ui.lock"))
+    if not lock.tryLock(100):
+        print("Poweradjust 3 UI is already running.")
+        sys.exit(0)
 
     window = PoweradjustUI(start_in_tray=args.tray)
     if args.tray:
