@@ -492,13 +492,14 @@ def _fan_tick(target: FanTarget, temp: float, last_raw: int | None,
 class DaemonState:
     """Thread-safe per-fan state for the daemon."""
 
-    def __init__(self, targets: list[FanTarget]):
+    def __init__(self, targets: list[FanTarget], config_path: str | None = None):
         self._lock = threading.Lock()
         self.targets = {t.id: t for t in targets}
         self.states: dict[str, FanState] = {t.id: FanState(mode=t.mode, manual_pct=t.manual_pct) for t in targets}
         self.gpus: dict[str, GpuInfo] = {}
         self.fd: int | None = None
         self.running = False
+        self.config_path = config_path
 
     def get_state(self, fan_id: str) -> FanState | None:
         with self._lock:
@@ -641,6 +642,10 @@ class _APIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _persist_config(self):
+        if self.daemon_state.config_path:
+            save_config(self.daemon_state.config_path, list(self.daemon_state.targets.values()))
+
     def do_GET(self):
         if self.path == "/api/status":
             self._json(self.daemon_state.snapshot())
@@ -685,6 +690,7 @@ class _APIHandler(BaseHTTPRequestHandler):
                     self.daemon_state.states[fan_id].mode = "manual"
                     self.daemon_state.states[fan_id].manual_pct = float(pct)
                     _log("info", f"Manual override: {fan_id} speed set to {pct:.0f}%")
+                    self._persist_config()
                     self._json({"ok": True, "fan": fan_id, "pct": pct})
                 elif action == "mode":
                     mode = body.get("mode")
@@ -694,6 +700,7 @@ class _APIHandler(BaseHTTPRequestHandler):
                     target.mode = mode
                     self.daemon_state.states[fan_id].mode = mode
                     _log("info", f"Mode change: {fan_id} set to {mode}")
+                    self._persist_config()
                     self._json({"ok": True, "fan": fan_id, "mode": mode})
                 else:
                     self._json({"error": "not found"}, 404)
@@ -913,7 +920,7 @@ def main() -> None:
             parser.error("--daemon requires --config or --gpu-id")
 
         # Start API server in a thread, then run daemon loop
-        state = DaemonState(targets)
+        state = DaemonState(targets, config_path=args.config)
         gpus = enumerate_gpus()
         state.gpus = {g.id: g for g in gpus}
         start_api_server(state, args.api_port)
