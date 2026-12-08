@@ -456,7 +456,7 @@ class PoweradjustUI(QMainWindow):
         self.tray = QSystemTrayIcon(self._make_icon(), self)
         self.tray.setToolTip("Poweradjust 3")
         self._tray_fan_actions: list[QAction] = []
-        self._tray_menu = QMenu()
+        self._tray_menu = QMenu(self)
         self._rebuild_tray_menu()
         self.tray.setContextMenu(self._tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
