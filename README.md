@@ -202,3 +202,7 @@ captures of Aquasuite — see `extract_hid.py` for the extraction tool.
 - Direct HID status reads (`--status` without daemon) timeout when the device is idle (no periodic input reports)
 - Only the speed setpoint is writable; full config (curves, modes) not yet supported
 - NVML fan control requires root (the daemon service runs as root)
+
+## License
+
+MIT — see [LICENSE](LICENSE).
