@@ -6,7 +6,10 @@ PYTEST   := uv run --with pytest pytest
 VENV     := .venv
 VENV_PY  := $(VENV)/bin/python
 
-.PHONY: install uninstall test run status logs clean ui ui-tray ui-deps install-ui init-config
+.PHONY: help install uninstall test run status logs clean ui ui-tray ui-deps install-ui init-config
+
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 install: ## Install and start the systemd daemon
 	sudo cp $(SVC_SRC) $(SVC_DST)
