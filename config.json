@@ -20,7 +20,7 @@
       "source_gpu_id": "0000:05:00.0",
       "output_type": "nvidia-smi",
       "min_temp": 30,
-      "max_temp": 80,
+      "max_temp": 75,
       "min_pct": 20,
       "max_pct": 100,
       "idle_timeout": 600,
