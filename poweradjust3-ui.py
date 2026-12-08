@@ -857,8 +857,11 @@ def main():
         print("Poweradjust 3 UI is already running.")
         sys.exit(0)
 
-    window = PoweradjustUI(start_in_tray=args.tray)
-    if args.tray:
+    settings = QSettings("Aquacomputer", "Poweradjust3")
+    start_in_tray = args.tray or settings.value("start_in_tray", False, type=bool)
+
+    window = PoweradjustUI(start_in_tray=start_in_tray)
+    if start_in_tray:
         window.hide()
     else:
         window.show()
