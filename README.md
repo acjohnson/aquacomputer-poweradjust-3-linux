@@ -144,7 +144,8 @@ make ui-tray     # start in tray
 make install-ui  # add desktop launcher entry
 ```
 
-Settings (poll interval, graph window, tray behavior) persist via QSettings.
+Settings (poll interval, graph window, tray behavior) persist via QSettings
+to `~/.config/Aquacomputer/Poweradjust3.conf`.
 
 ## HTTP API
 
