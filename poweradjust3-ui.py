@@ -26,18 +26,16 @@ except ImportError:
 import argparse
 import json
 import shutil
-import time
 import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QSize, QLoggingCategory, QLockFile, QStandardPaths
+from PySide6.QtCore import Qt, QSettings, QThread, Signal, QLoggingCategory, QLockFile, QStandardPaths
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QPainter, QColor
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QSlider, QGroupBox, QSystemTrayIcon, QMenu, QSizePolicy,
-    QFrame, QGridLayout, QCheckBox, QMenuBar, QRadioButton, QButtonGroup,
+    QFrame, QCheckBox, QMenuBar, QRadioButton, QButtonGroup,
 )
 import pyqtgraph as pg
 
@@ -249,7 +247,6 @@ class PoweradjustUI(QMainWindow):
         self._daemon_connected = False
         self._quitting = False
         self._last_speed_set = 0.0
-        self._nam = QNetworkAccessManager(self)
 
         # Per-fan data buffers for the graph
         self.timestamps: deque[datetime] = deque(maxlen=MAX_POINTS)
@@ -814,27 +811,24 @@ def main():
     tray_menu = QMenu()
 
     poller = DaemonPoller()
-    state = {"window": None, "fan_actions": []}
+    state = {"window": None, "fan_actions": {}}
 
     def _update_tray_fan_status(data: dict):
         """Update tray menu fan status lines and tooltip from poller data."""
         fans = data.get("fans", {})
         if not fans:
             return
-        # Remove old fan actions
-        for act in state["fan_actions"]:
-            tray_menu.removeAction(act)
-        state["fan_actions"].clear()
         # Find the first separator to insert before
         first_sep = None
-        for i in range(tray_menu.actions().__len__()):
-            act = tray_menu.actions()[i]
+        for act in tray_menu.actions():
             if act.isSeparator():
                 first_sep = act
                 break
-        # Insert new fan status actions before first separator
+        # Update or create fan actions (keyed by fan ID)
         tooltip_parts = []
+        seen_ids = set()
         for fid, fan_data in fans.items():
+            seen_ids.add(fid)
             st = fan_data.get("state", {})
             target = fan_data.get("target", {})
             name = target.get("name", fid)
@@ -842,13 +836,20 @@ def main():
             pct = st.get("fan_pct")
             line = f"{name}: {temp:.0f}°C / {pct:.0f}%" if temp is not None and pct is not None else f"{name}: --"
             tooltip_parts.append(line)
-            act = QAction(line, tray_menu)
-            act.setEnabled(False)
-            if first_sep:
-                tray_menu.insertAction(first_sep, act)
+            if fid in state["fan_actions"]:
+                state["fan_actions"][fid].setText(line)
             else:
-                tray_menu.addAction(act)
-            state["fan_actions"].append(act)
+                act = QAction(line, tray_menu)
+                act.setEnabled(False)
+                if first_sep:
+                    tray_menu.insertAction(first_sep, act)
+                else:
+                    tray_menu.addAction(act)
+                state["fan_actions"][fid] = act
+        # Remove actions for fans that no longer exist
+        for fid in list(state["fan_actions"]):
+            if fid not in seen_ids:
+                tray_menu.removeAction(state["fan_actions"].pop(fid))
         if tooltip_parts:
             tray.setToolTip(" | ".join(tooltip_parts))
 
