@@ -236,7 +236,7 @@ class DaemonPoller(QThread):
 # ─── Main window ─────────────────────────────────────────────────────────────
 class PoweradjustUI(QMainWindow):
     def __init__(self, poller: DaemonPoller | None = None,
-                 on_destroyed=None):
+                 on_destroyed=None, history: dict | None = None):
         super().__init__()
         self.setWindowTitle("Poweradjust 3")
         self.setWindowIcon(_load_icon())
@@ -248,10 +248,15 @@ class PoweradjustUI(QMainWindow):
         self._quitting = False
         self._last_speed_set = 0.0
 
-        # Per-fan data buffers for the graph
-        self.timestamps: deque[datetime] = deque(maxlen=MAX_POINTS)
-        self._fan_temps: dict[str, deque] = {}
-        self._fan_speeds: dict[str, deque] = {}
+        # Per-fan data buffers for the graph (shared across window instances)
+        if history is not None:
+            self.timestamps = history["timestamps"]
+            self._fan_temps = history["fan_temps"]
+            self._fan_speeds = history["fan_speeds"]
+        else:
+            self.timestamps: deque[datetime] = deque(maxlen=MAX_POINTS)
+            self._fan_temps: dict[str, deque] = {}
+            self._fan_speeds: dict[str, deque] = {}
 
         # Fan selector state
         self._fan_ids: list[str] = []
@@ -460,23 +465,10 @@ class PoweradjustUI(QMainWindow):
     def _on_data(self, data: dict):
         self._daemon_connected = True
         fans = data.get("fans", {})
-        now = datetime.now()
 
         # Populate fan selector on first data
         if not self._fan_ids:
             self._populate_fan_selector(fans)
-
-        # Append to history buffers
-        self.timestamps.append(now)
-        for fid, fan_data in fans.items():
-            state = fan_data.get("state", {})
-            target = fan_data.get("target", {})
-            temp = state.get("gpu_temp")
-            pct = state.get("fan_pct")
-            if temp is not None and fid in self._fan_temps:
-                self._fan_temps[fid].append(temp)
-            if pct is not None and fid in self._fan_speeds:
-                self._fan_speeds[fid].append(pct)
 
         # Update fan card labels
         for fid, fan_data in fans.items():
@@ -588,8 +580,8 @@ class PoweradjustUI(QMainWindow):
             color = FAN_COLORS[i % len(FAN_COLORS)]
             self._fan_names[fid] = name
             self._fan_targets[fid] = target
-            self._fan_temps[fid] = deque(maxlen=MAX_POINTS)
-            self._fan_speeds[fid] = deque(maxlen=MAX_POINTS)
+            self._fan_temps.setdefault(fid, deque(maxlen=MAX_POINTS))
+            self._fan_speeds.setdefault(fid, deque(maxlen=MAX_POINTS))
 
             # Create fan card
             card = self._make_fan_card(fid, name, color)
@@ -812,6 +804,22 @@ def main():
 
     poller = DaemonPoller()
     state = {"window": None, "fan_actions": {}}
+    history = {"timestamps": deque(maxlen=MAX_POINTS), "fan_temps": {}, "fan_speeds": {}}
+
+    def _record_data(data: dict):
+        """Append poll data to shared history buffers (runs continuously)."""
+        fans = data.get("fans", {})
+        if not fans:
+            return
+        history["timestamps"].append(datetime.now())
+        for fid, fan_data in fans.items():
+            st = fan_data.get("state", {})
+            temp = st.get("gpu_temp")
+            pct = st.get("fan_pct")
+            if temp is not None:
+                history["fan_temps"].setdefault(fid, deque(maxlen=MAX_POINTS)).append(temp)
+            if pct is not None:
+                history["fan_speeds"].setdefault(fid, deque(maxlen=MAX_POINTS)).append(pct)
 
     def _update_tray_fan_status(data: dict):
         """Update tray menu fan status lines and tooltip from poller data."""
@@ -861,6 +869,7 @@ def main():
         w = PoweradjustUI(
             poller=poller,
             on_destroyed=lambda: state.update(window=None),
+            history=history,
         )
         state["window"] = w
         w.show()
@@ -897,6 +906,7 @@ def main():
     tray.activated.connect(_on_tray_activated)
     tray.show()
 
+    poller.data_received.connect(_record_data)
     poller.data_received.connect(_update_tray_fan_status)
     poller.start()
 
