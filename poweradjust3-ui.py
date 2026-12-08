@@ -237,15 +237,17 @@ class DaemonPoller(QThread):
 
 # ─── Main window ─────────────────────────────────────────────────────────────
 class PoweradjustUI(QMainWindow):
-    def __init__(self, start_in_tray: bool = False):
+    def __init__(self, poller: DaemonPoller | None = None,
+                 on_destroyed=None):
         super().__init__()
         self.setWindowTitle("Poweradjust 3")
-        self.setWindowIcon(self._make_icon())
+        self.setWindowIcon(_load_icon())
         self.setMinimumSize(720, 560)
         self.resize(860, 620)
 
         self.settings = QSettings("Aquacomputer", "Poweradjust3")
         self._daemon_connected = False
+        self._quitting = False
         self._last_speed_set = 0.0
         self._nam = QNetworkAccessManager(self)
 
@@ -269,16 +271,17 @@ class PoweradjustUI(QMainWindow):
         self._fan_button_group: QButtonGroup | None = None
         self._selected_fan_id: str = ""
 
+        self._on_destroyed = on_destroyed
+
         self._build_ui()
         self._build_menubar()
-        self._build_tray()
         self._connect_signals()
 
-        # Start polling
-        self.poller = DaemonPoller()
-        self.poller.data_received.connect(self._on_data)
-        self.poller.error_occurred.connect(self._on_poll_error)
-        self.poller.start()
+        # Poller is owned by main(); we just connect to its signals
+        self.poller = poller
+        if self.poller:
+            self.poller.data_received.connect(self._on_data)
+            self.poller.error_occurred.connect(self._on_poll_error)
 
     # ── UI construction ─────────────────────────────────────────────────────
     def _build_ui(self):
@@ -451,46 +454,6 @@ class PoweradjustUI(QMainWindow):
         for graph in self._fan_graphs.values():
             graph.setXRange(*x_range, padding=0)
 
-    # ── System tray ─────────────────────────────────────────────────────────
-    def _build_tray(self):
-        self.tray = QSystemTrayIcon(self._make_icon(), self)
-        self.tray.setToolTip("Poweradjust 3")
-        self._tray_fan_actions: list[QAction] = []
-        self._tray_menu = QMenu(self)
-        self._rebuild_tray_menu()
-        self.tray.setContextMenu(self._tray_menu)
-        self.tray.activated.connect(self._on_tray_activated)
-        self.tray.show()
-
-    def _rebuild_tray_menu(self):
-        self._tray_menu.clear()
-        self._tray_fan_actions = []
-        if self._fan_ids:
-            for fid in self._fan_ids:
-                name = self._fan_names.get(fid, fid)
-                action = QAction(name, self)
-                action.setEnabled(False)
-                self._tray_menu.addAction(action)
-                self._tray_fan_actions.append(action)
-        else:
-            action = QAction("Poweradjust 3", self)
-            action.setEnabled(False)
-            self._tray_menu.addAction(action)
-            self._tray_fan_actions.append(action)
-        self._tray_menu.addSeparator()
-        show_action = QAction("Show", self)
-        show_action.triggered.connect(self.show)
-        self._tray_menu.addAction(show_action)
-        self._tray_menu.addSeparator()
-        quit_action = QAction("Quit", self)
-        quit_action.triggered.connect(self._force_quit)
-        self._tray_menu.addAction(quit_action)
-
-    def _on_tray_activated(self, reason):
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self.show()
-            self.activateWindow()
-
     # ── Signal connections ──────────────────────────────────────────────────
     def _connect_signals(self):
         self.slider.valueChanged.connect(self._on_slider_changed)
@@ -586,21 +549,6 @@ class PoweradjustUI(QMainWindow):
             f"Connected — {fan_count} fan{'s' if fan_count != 1 else ''}{idle_str}"
         )
 
-        # Update tray tooltip and per-fan status lines
-        if self.tray:
-            tooltip_parts = []
-            for i, fid in enumerate(self._fan_ids):
-                fan_data = fans.get(fid, {})
-                state = fan_data.get("state", {})
-                name = self._fan_names.get(fid, fid)
-                temp = state.get("gpu_temp")
-                pct = state.get("fan_pct")
-                line = f"{name}: {temp:.0f}°C / {pct:.0f}%"
-                tooltip_parts.append(line)
-                if i < len(self._tray_fan_actions):
-                    self._tray_fan_actions[i].setText(line)
-            status_text = " | ".join(tooltip_parts) if tooltip_parts else "Poweradjust 3"
-            self.tray.setToolTip(status_text)
 
     def _on_poll_error(self, msg: str):
         self._daemon_connected = False
@@ -693,8 +641,6 @@ class PoweradjustUI(QMainWindow):
             speed_label = legend.getLabel("Speed")
             if speed_label:
                 speed_label.setColor("#ffd43b")
-
-        self._rebuild_tray_menu()
 
         # Select first fan by default
         if self._fan_ids:
@@ -818,20 +764,20 @@ class PoweradjustUI(QMainWindow):
 
     # ── Window events ───────────────────────────────────────────────────────
     def closeEvent(self, event):
+        if self._quitting:
+            event.accept()
+            return
         if self._close_to_tray_action.isChecked():
-            event.ignore()
-            self.hide()
-            self.tray.showMessage(
-                "Poweradjust 3",
-                "Running in system tray",
-                QSystemTrayIcon.MessageIcon.Information,
-                2000,
-            )
+            if self._on_destroyed:
+                self._on_destroyed()
+            self.deleteLater()
+            event.accept()
         else:
             self._force_quit()
+            event.accept()
 
     def _force_quit(self):
-        self.poller.stop()
+        self._quitting = True
         QApplication.quit()
 
     # ── Icon helper ─────────────────────────────────────────────────────────
@@ -851,6 +797,7 @@ def main():
     app.setApplicationName("Poweradjust3")
     app.setDesktopFileName("poweradjust3")
     app.setStyleSheet(DARK_QSS)
+    app.setQuitOnLastWindowClosed(False)
 
     lock = QLockFile(os.path.join(QStandardPaths.writableLocation(QStandardPaths.TempLocation), "poweradjust3-ui.lock"))
     if not lock.tryLock(100):
@@ -860,11 +807,100 @@ def main():
     settings = QSettings("Aquacomputer", "Poweradjust3")
     start_in_tray = args.tray or settings.value("start_in_tray", False, type=bool)
 
-    window = PoweradjustUI(start_in_tray=start_in_tray)
-    if start_in_tray:
-        window.hide()
-    else:
-        window.show()
+    # Tray icon and menu are owned here (parented to app) so they survive
+    # window destruction. The window is created/destroyed on demand.
+    tray = QSystemTrayIcon(_load_icon(), app)
+    tray.setToolTip("Poweradjust 3")
+    tray_menu = QMenu()
+
+    poller = DaemonPoller()
+    state = {"window": None, "fan_actions": []}
+
+    def _update_tray_fan_status(data: dict):
+        """Update tray menu fan status lines and tooltip from poller data."""
+        fans = data.get("fans", {})
+        if not fans:
+            return
+        # Remove old fan actions
+        for act in state["fan_actions"]:
+            tray_menu.removeAction(act)
+        state["fan_actions"].clear()
+        # Find the first separator to insert before
+        first_sep = None
+        for i in range(tray_menu.actions().__len__()):
+            act = tray_menu.actions()[i]
+            if act.isSeparator():
+                first_sep = act
+                break
+        # Insert new fan status actions before first separator
+        tooltip_parts = []
+        for fid, fan_data in fans.items():
+            st = fan_data.get("state", {})
+            target = fan_data.get("target", {})
+            name = target.get("name", fid)
+            temp = st.get("gpu_temp")
+            pct = st.get("fan_pct")
+            line = f"{name}: {temp:.0f}°C / {pct:.0f}%" if temp is not None and pct is not None else f"{name}: --"
+            tooltip_parts.append(line)
+            act = QAction(line, tray_menu)
+            act.setEnabled(False)
+            if first_sep:
+                tray_menu.insertAction(first_sep, act)
+            else:
+                tray_menu.addAction(act)
+            state["fan_actions"].append(act)
+        if tooltip_parts:
+            tray.setToolTip(" | ".join(tooltip_parts))
+
+    def _show_window():
+        if state["window"] is not None:
+            state["window"].show()
+            state["window"].activateWindow()
+            return
+        w = PoweradjustUI(
+            poller=poller,
+            on_destroyed=lambda: state.update(window=None),
+        )
+        state["window"] = w
+        w.show()
+
+    def _quit():
+        if state["window"] is not None:
+            state["window"]._quitting = True
+            state["window"].deleteLater()
+            state["window"] = None
+        poller.stop()
+        app.quit()
+
+    def _reset_tray_menu():
+        """Reset tray menu to default state (no window open)."""
+        tray_menu.clear()
+        action = QAction("Poweradjust 3", tray_menu)
+        action.setEnabled(False)
+        tray_menu.addAction(action)
+        tray_menu.addSeparator()
+        show_action = QAction("Show", tray_menu)
+        show_action.triggered.connect(_show_window)
+        tray_menu.addAction(show_action)
+        tray_menu.addSeparator()
+        quit_action = QAction("Quit", tray_menu)
+        quit_action.triggered.connect(_quit)
+        tray_menu.addAction(quit_action)
+
+    def _on_tray_activated(reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            _show_window()
+
+    _reset_tray_menu()
+    tray.setContextMenu(tray_menu)
+    tray.activated.connect(_on_tray_activated)
+    tray.show()
+
+    poller.data_received.connect(_update_tray_fan_status)
+    poller.start()
+
+    if not start_in_tray:
+        _show_window()
 
     sys.exit(app.exec())
 
