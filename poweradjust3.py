@@ -615,7 +615,7 @@ def _daemon_tick(state: DaemonState, target: FanTarget) -> None:
                 else:
                     _log("info", f"[{target.id}] fan speed DOWN {fan_state.last_raw} → {raw}  ({pct:.0f}%)  GPU {temp:.0f}°C")
             fan_state.last_raw = raw
-        except (RuntimeError, ValueError) as e:
+        except (RuntimeError, ValueError, OSError) as e:
             if target.output_type == "nvidia-smi":
                 fan_state.fan_control_supported = False
                 _log("warn", f"[{target.id}] fan control not supported ({e}); "
